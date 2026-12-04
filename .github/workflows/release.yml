@@ -1,0 +1,174 @@
+name: Release Firmware & Skill Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    paths:
+      - VERSION
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v1.0.0); defaults to v<VERSION>"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Dual-Board Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < VERSION)"
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VER}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+          if [ "$REF_TYPE" != "tag" ] && [ "$EVENT_NAME" = "push" ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "Tag ${TAG} already exists on origin; skipping auto-release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio
+          key: ${{ runner.os }}-pio-${{ hashFiles('firmware/platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Install PlatformIO & test dependencies
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          python -m pip install --upgrade pip platformio "mcp>=1.6.0" PyYAML Pillow numpy requests pyserial bleak
+
+      - name: Run Skill & Python sanity checks
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          python scripts/install_skill.py --check
+          python -m unittest mcp_server/test_mcp_server.py -v
+          python -m unittest vision/test_screen_capture.py -v
+
+      - name: Build xiao_esp32s3 (8MB) & xiao_esp32s3_plus (16MB)
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          pio run -d firmware -e xiao_esp32s3
+          pio run -d firmware -e xiao_esp32s3_plus
+
+      - name: Package release assets
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          cp firmware/.pio/build/xiao_esp32s3/firmware.factory.bin \
+            "dist/xiao-phone-agent-${TAG}-xiao-esp32s3-factory.bin"
+          cp firmware/.pio/build/xiao_esp32s3/firmware.bin \
+            "dist/xiao-phone-agent-${TAG}-xiao-esp32s3-ota.bin"
+
+          cp firmware/.pio/build/xiao_esp32s3_plus/firmware.factory.bin \
+            "dist/xiao-phone-agent-${TAG}-xiao-esp32s3-plus-factory.bin"
+          cp firmware/.pio/build/xiao_esp32s3_plus/firmware.bin \
+            "dist/xiao-phone-agent-${TAG}-xiao-esp32s3-plus-ota.bin"
+
+          zip -j "dist/xiao-phone-agent-${TAG}-skill-bundle.zip" \
+            .agents/skills/xiao-phone-agent/SKILL.md \
+            scripts/install_skill.py \
+            docs/ai_usage_guide.md
+
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Ensure release tag exists
+        if: steps.meta.outputs.should_release == 'true' && github.ref_type != 'tag'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          notes = f"""## XIAO ESP32S3 Phone Agent {tag}
+
+          ### Ready-to-Flash Firmware Assets
+          - **Seeed Studio XIAO ESP32S3 (8MB)**: `xiao-phone-agent-{tag}-xiao-esp32s3-factory.bin`
+          - **Seeed Studio XIAO ESP32S3 Plus (16MB)**: `xiao-phone-agent-{tag}-xiao-esp32s3-plus-factory.bin`
+          - **OTA App-Only Binaries**: `*-ota.bin` (flash at `0x10000`)
+          - **AI Skill Bundle**: `xiao-phone-agent-{tag}-skill-bundle.zip` (Antigravity / Codex / Claude)
+
+          ### One-Line Flash with `esptool`
+          ```bash
+          # Standard XIAO ESP32S3 (8MB)
+          python -m esptool --chip esp32s3 --baud 460800 write_flash 0x0 xiao-phone-agent-{tag}-xiao-esp32s3-factory.bin
+
+          # XIAO ESP32S3 Plus (16MB)
+          python -m esptool --chip esp32s3 --baud 460800 write_flash 0x0 xiao-phone-agent-{tag}-xiao-esp32s3-plus-factory.bin
+          ```
+
+          > Full setup & AI integration guide: see `docs/installation.md` and `docs/ai_usage_guide.md`.
+          """
+          import textwrap
+          Path("release_notes.md").write_text(textwrap.dedent(notes), encoding="utf-8")
+          PY
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file release_notes.md
+          else
+            gh release create "${TAG}" dist/* --title "Release ${TAG}" --notes-file release_notes.md
+          fi

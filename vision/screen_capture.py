@@ -19,8 +19,13 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageGrab
-import win32gui
-import win32ui
+
+try:
+    import win32gui
+    import win32ui
+except ImportError:  # Non-Windows CI / headless environments
+    win32gui = None  # type: ignore[assignment]
+    win32ui = None  # type: ignore[assignment]
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PW_CLIENTONLY = 0x1
@@ -290,6 +295,8 @@ def capture_android(
 
 def list_mirror_windows(include_all: bool = False) -> list[dict[str, Any]]:
     """Enumerate visible non-minimized top-level windows with positive client rects."""
+    if win32gui is None:
+        return []
     _ensure_dpi_awareness()
     results: list[dict[str, Any]] = []
 
@@ -485,8 +492,22 @@ def capture_window(
 ) -> CaptureResult:
     """Capture a Windows mirror window client area with optional border auto-crop."""
     start = time.perf_counter()
-    _ensure_dpi_awareness()
     target_label = f"hwnd:{hwnd}" if hwnd is not None else title_pattern
+    if win32gui is None or win32ui is None:
+        return CaptureResult(
+            ok=False,
+            source="window",
+            target=target_label,
+            path="",
+            width=0,
+            height=0,
+            raw_width=0,
+            raw_height=0,
+            crop_box=[0, 0, 0, 0],
+            elapsed_ms=_elapsed_ms(start),
+            error="win32gui_unavailable_on_this_platform",
+        )
+    _ensure_dpi_awareness()
 
     resolved = _resolve_target_window(title_pattern, hwnd)
     if resolved is None:

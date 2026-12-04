@@ -1,0 +1,60 @@
+# 系统架构设计（Architecture）
+
+本项目采用 **“AI 大脑 + PC 视觉感知（眼）+ ESP32-S3 BLE HID 执行（手）+ Playbook 本地经验沉淀”** 的松耦合闭环架构，兼容 **iOS（免越狱）** 与 **Android**。
+
+---
+
+## 1. 整体架构图
+
+```mermaid
+flowchart LR
+    AI["AI Agent (Antigravity / Claude / Codex / Gemini)"]
+    MCP["MCP Server (mcp_server/server.py)"]
+    PB["PlaybookStore (builtin YAML + private local YAML)"]
+    VIS["Vision Eye (vision/screen_capture.py)"]
+    TR["XiaoTransport (USB Serial / LAN HTTP / PC BLE)"]
+    ADB["Android ADB (pm / dumpsys / screencap)"]
+    ESP["XIAO ESP32S3 / Plus (NimBLE 3-Slot Absolute HID + Web/API)"]
+    IOS["iPhone (AirPlay Mirror + BLE HID + AssistiveTouch)"]
+    AND["Android (USB/Wireless ADB + BLE HID / scrcpy)"]
+
+    AI <-- "MCP stdio / Tools & Prompt" --> MCP
+    MCP --> PB
+    MCP --> VIS
+    MCP --> TR
+    MCP --> ADB
+    VIS <-- "PrintWindow + Auto Crop" --> IOS
+    VIS <-- "ADB screencap / scrcpy" --> AND
+    ADB --> AND
+    TR --> ESP
+    ESP -- "BLE Absolute HID + Keyboard" --> IOS
+    ESP -- "BLE Absolute HID + Keyboard" --> AND
+```
+
+---
+
+## 2. 四大核心子系统
+
+### 2.1 执行层（`firmware/` — “手”）
+- **3 槽位独立 BLE 身份（`Slot 1 / 2 / 3`）**：基于芯片 base eFuse MAC 为每个槽位派生独立的随机静态 BLE MAC（高位 `0xC0`）及设备名 `XIAO-HID-S1..S3`，避免多台手机抢连同一蓝牙广播。
+- **BLE 复合 HID**：
+  - Report ID 1：8 字节标准 Boot Keyboard + 1 字节 LED Output，支持 `CMD/CTRL/ALT/SHIFT` 组合键与全键盘控制。
+  - Report ID 2：6 字节 **绝对坐标鼠标**（`X/Y: 0..32767`、滚轮、3 按键），严格遵守 iOS `AssistiveTouch` “先移动 → 延时 → 按下/抬起” 分包时序，并用平滑步进插值实现防惯性 `swipe`，同时向下兼容相对 `mouse_move`。
+- **BLE 广播看门狗 & Wi-Fi 状态机**：
+  - 断连立即重启广播，主循环每 5s 自检确保广播不掉线。
+  - STA 尝试连路由器采用 3 次断开 / 12s 退避保护，失败后自动拉起无冲突网段的兜底 SoftAP（`192.168.144.1/24`）并每 60s 低频后台重连一次。
+
+### 2.2 感知层（`vision/` — “眼”）
+- **Android**：优先调用 `adb exec-out screencap -p` 无损抓取帧缓冲。
+- **Windows 投屏窗口**：支持 `UxPlay`、`scrcpy`、`AirServer`、`LonelyScreen`、`LetsView` 等主流窗口，采用 `PrintWindow`（`PW_CLIENTONLY | PW_RENDERFULLCONTENT`）优先捕获客户区并带 `ImageGrab` 兜底。
+- **黑边自动裁切（`crop_black_borders`）**：基于图像行列 95 分位数亮度过滤投屏黑边（letterbox），使截图尺寸直接对齐物理屏幕，确保 AI 计算的归一化坐标 `(0.0..1.0)` 与硬件绝对坐标 `0..32767` 一一对应。
+
+### 2.3 MCP 接口层（`mcp_server/`）
+- 使用官方 Python `mcp` SDK（兼容 v1 `FastMCP` 与 v2 `MCPServer`）通过 stdio 暴露 19 个工具和标准工作流 Prompt。
+- `capture_screen` 在一次工具调用中同时返回元信息 JSON 与 PNG `Image` 内容块，降低大模型往返开销。
+
+### 2.4 自学习记忆层（`mcp_server/playbook_store.py` + `playbooks/`）
+- **两级分层存储**：
+  - `playbooks/builtin/`：随源码发布的公共基线模板（只读）。
+  - `playbooks/local/`：运行期由 `playbook_learn` / `playbook_record_outcome` 写入的用户个人经验（写入 `.gitignore`，同 `id` 自动覆盖基线）。
+- **中英文双模检索 + 反馈触发**：结合触发词子串命中、ASCII 分词、CJK 二元分词与平台/成功率加权；未达到阈值时不强行猜测，返回 `guidance_hint` 促使 AI 先问清用户再沉淀。

@@ -20,6 +20,14 @@
 #define LED_BUILTIN 21
 #endif
 
+#ifndef FW_VERSION
+#define FW_VERSION "1.0.0"
+#endif
+
+#ifndef BOARD_VARIANT
+#define BOARD_VARIANT "xiao-esp32s3-plus"
+#endif
+
 static const char* FW_NAME = "xiao-s3-plus-ble-web";
 static const char* MDNS_HOST = "xiao-hid";
 static const char* AP_SSID = "XIAO-S3-Setup";
@@ -607,6 +615,8 @@ static void populateFullStatus(JsonDocument& resp) {
     esp_chip_info(&chipInfo);
     resp["ok"] = true;
     resp["fw"] = FW_NAME;
+    resp["fw_version"] = FW_VERSION;
+    resp["board_variant"] = BOARD_VARIANT;
     resp["chip_model"] = ESP.getChipModel();
     resp["chip_rev"] = ESP.getChipRevision();
     resp["chip_cores"] = chipInfo.cores;
@@ -856,6 +866,8 @@ static String processCommandDoc(const JsonDocument& req) {
         resp["ok"] = true;
         resp["uptime_ms"] = millis();
         resp["fw"] = FW_NAME;
+        resp["fw_version"] = FW_VERSION;
+        resp["board_variant"] = BOARD_VARIANT;
         resp["out_mode"] = "ble";
     } else if (strcmp(cmd, "info") == 0 || strcmp(cmd, "config_get") == 0) {
         populateFullStatus(resp);

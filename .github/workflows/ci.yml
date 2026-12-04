@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  build-firmware:
+    name: Build Firmware (XIAO ESP32S3 & Plus)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio
+          key: ${{ runner.os }}-pio-${{ hashFiles('firmware/platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade pip platformio
+
+      - name: Build xiao_esp32s3 (8MB)
+        run: pio run -d firmware -e xiao_esp32s3
+
+      - name: Build xiao_esp32s3_plus (16MB)
+        run: pio run -d firmware -e xiao_esp32s3_plus
+
+      - name: Verify factory and app binaries
+        run: |
+          test -f firmware/.pio/build/xiao_esp32s3/firmware.factory.bin
+          test -f firmware/.pio/build/xiao_esp32s3/firmware.bin
+          test -f firmware/.pio/build/xiao_esp32s3_plus/firmware.factory.bin
+          test -f firmware/.pio/build/xiao_esp32s3_plus/firmware.bin
+          ls -lh firmware/.pio/build/xiao_esp32s3/firmware*.bin firmware/.pio/build/xiao_esp32s3_plus/firmware*.bin
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiao-esp32s3-firmware-bins
+          path: |
+            firmware/.pio/build/xiao_esp32s3/firmware.bin
+            firmware/.pio/build/xiao_esp32s3/firmware.factory.bin
+            firmware/.pio/build/xiao_esp32s3_plus/firmware.bin
+            firmware/.pio/build/xiao_esp32s3_plus/firmware.factory.bin
+
+  test-python:
+    name: Test Python MCP, Playbooks, Vision & Skills
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "mcp>=1.6.0" PyYAML Pillow numpy requests pyserial bleak
+
+      - name: Verify cross-agent Skill bundle
+        run: python scripts/install_skill.py --check
+
+      - name: Run MCP & Playbook tests
+        run: python -m unittest mcp_server/test_mcp_server.py -v
+
+      - name: Run Vision tests
+        run: python -m unittest vision/test_screen_capture.py -v

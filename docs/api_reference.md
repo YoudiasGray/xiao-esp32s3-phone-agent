@@ -1,0 +1,120 @@
+# 接口与协议参考（API & Protocol Reference）
+
+本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**19 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
+
+---
+
+## 1. HTTP REST API（ESP32-S3 板端 `80` 端口）
+
+- 鉴权：当板端配置了 `api_token`（通过 `set_token`）时，需在请求头携带 `X-API-Token: <token>` 或 `Authorization: Bearer <token>`。
+- 指针坐标规范：`x`、`y`、`x1`、`y1`、`x2`、`y2` 为归一化浮点数 **`[0.0, 1.0]`**，固件自动钳位并映射为 `0..32767`。
+
+| 方法 | 路径 | 请求体示例 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/status` | - | 查询固件名称/版本/板型、芯片温度、PSRAM、Wi-Fi/AP IP、BLE 连接、3 槽位及当前绝对坐标 |
+| `GET` | `/api/wifi/scan` | - | 扫描附近 2.4GHz Wi-Fi 热点列表 |
+| `POST` | `/api/wifi/connect` | `{"ssid":"MyWiFi","password":"***"}` | 连接并持久化 Wi-Fi 凭证 |
+| `POST` | `/api/wifi/forget` | `{}` | 清除已保存 Wi-Fi 并拉起兜底热点 `XIAO-S3-Setup` |
+| `POST` | `/api/ble/slot` | `{"slot":2,"name":"iPhone"}` | 切换 BLE 槽位（`1..3`，变更会触发重启） |
+| `POST` | `/api/ble/rename` | `{"slot":2,"name":"主力机"}` | 修改槽位备注名 |
+| `POST` | `/api/ble/clear_bonds` | `{}` | 清除当前槽位蓝牙配对记录 |
+| `POST` | `/api/hid/mouse/goto` | `{"x":0.5,"y":0.5}` | 绝对坐标指针定位（不点击） |
+| `POST` | `/api/hid/tap` | `{"x":0.5,"y":0.5,"button":"left","count":1}` | 绝对坐标点击（兼容 iOS AssistiveTouch 分包先移后点） |
+| `POST` | `/api/hid/long_press` | `{"x":0.5,"y":0.5,"ms":700}` | 绝对坐标长按（`100..5000 ms`） |
+| `POST` | `/api/hid/swipe` | `{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350}` | 归一化平滑滑动（`80..3000 ms`） |
+| `POST` | `/api/hid/mouse/move` | `{"dx":40,"dy":-20,"wheel":0}` | 相对位移/滚轮（基于当前绝对坐标累加） |
+| `POST` | `/api/hid/mouse/click` | `{"button":"left","count":1}` | 在当前指针位置点击 |
+| `POST` | `/api/hid/mouse/drag` | `{"dx":0,"dy":-180,"steps":12}` | 基于当前位置的相对平滑拖拽 |
+| `POST` | `/api/hid/key/text` | `{"text":"Hello"}` | 发送 ASCII 字符串按键 |
+| `POST` | `/api/hid/key/tap` | `{"key":"SPACE","mods":["CMD"]}` | 发送单键或组合键（支持 `CTRL`/`SHIFT`/`ALT`/`CMD`/`WIN`/`GUI` 等） |
+| `POST` | `/api/hid/batch` | `{"steps":[{"cmd":"tap","x":0.5,"y":0.5},{"cmd":"wait","ms":200}]}` | 批量顺序执行多个 HID 动作与 `wait` |
+| `POST` | `/api/cmd` | `{"cmd":"ping"}` | 通用 JSON 指令直通入口 |
+
+---
+
+## 2. USB 串口 & BLE GATT JSON-Line 协议
+
+- **USB 串口参数**：`115200` baud，原生 ESP32-S3 USB-Serial/JTAG，每行一条单行 JSON（`\n` 结尾），返回单行 JSON。
+- **BLE GATT Service UUID**：
+  - Service：`6e400001-b5a3-f393-e0a9-e50e24dcca9e`
+  - RX Characteristic（Write / Write-NR）：`6e400002-b5a3-f393-e0a9-e50e24dcca9e`
+  - TX Characteristic（Read / Notify）：`6e400003-b5a3-f393-e0a9-e50e24dcca9e`
+- **常用指令 `cmd`**：
+  `ping`、`info` / `config_get`、`psram_test`、`led`、`wifi_scan`、`wifi_connect`、`wifi_status`、`wifi_forget`、`ble_status`、`ble_clear_bonds`、`set_slot`、`rename_slot`、`set_token`、`mouse_goto`、`tap`、`long_press`、`swipe`、`mouse_move`、`mouse_click`、`mouse_down`、`mouse_up`、`mouse_drag`、`key_tap`、`key_text`、`hid_batch`。
+- **常见错误码**：`ble_not_connected`、`missing_xy`、`unsupported_key`、`unknown_hid_cmd`、`unknown_cmd`、`invalid_json: ...`。
+
+---
+
+## 3. MCP Server 工具清单（`python -m mcp_server.server`）
+
+- **Prompt**：`phone_agent_workflow(goal, platform="auto")`
+- **设备与视觉（3 个）**：
+  - `device_status()`
+  - `switch_ble_slot(slot)`
+  - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 返回 `[json_meta, Image]`
+- **物理蓝牙 HID 控制（7 个）**：
+  - `phone_tap(x, y, button="left", count=1)`
+  - `phone_long_press(x, y, ms=700, button="left")`
+  - `phone_swipe(x1, y1, x2, y2, duration_ms=350, button="left")`
+  - `phone_goto(x, y)`
+  - `phone_type_text(text)`
+  - `phone_key_tap(key, mods=None)`
+  - `phone_batch(steps)`
+- **Android ADB 快捷工具（3 个）**：
+  - `android_list_apps(third_party_only=True, keyword="", serial="")`
+  - `android_launch_app(package, serial="")`
+  - `android_foreground_app(serial="")`
+- **自学习 Playbook 引擎（6 个）**：
+  - `playbook_search(query, platform="any", limit=5)`
+  - `playbook_list(platform="any", scope="all")`
+  - `playbook_get(playbook_id)`
+  - `playbook_learn(title, platform, steps, triggers, summary="", playbook_id="", execution_mode="hid_ui_steps", preconditions=None, pitfalls=None, source="user_taught")`
+  - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`
+  - `playbook_delete(playbook_id)`
+
+---
+
+## 4. Playbook YAML Schema（`playbooks/builtin/` & `playbooks/local/`）
+
+```yaml
+id: string                  # ASCII kebab-case 唯一标识
+title: string               # 中文/英文可读标题
+platform: ios|android|any   # 目标平台
+execution_mode: adb_command|hid_ui_steps|shortcut_hotkey|hybrid
+summary: string             # 适用场景简述
+triggers: [string, ...]     # 自然语言触发短语列表
+preconditions: [string, ...]
+steps:
+  - action: string          # MCP 工具名或动作标识
+    args: { ... }
+    note: string
+pitfalls: [string, ...]     # 避坑提示
+source: builtin|user_taught|agent_verified
+confidence: high|medium|low # 根据 success_count / fail_count 自动演化
+success_count: int
+fail_count: int
+last_used_at: string        # ISO-8601
+updated_at: string          # ISO-8601
+```
+
+---
+
+## 5. PC CLI 工具命令速查
+
+```bash
+# 1. USB 串口客户端
+python host/xiao_client.py info
+python host/xiao_client.py click-at 0.5 0.5
+python host/xiao_client.py swipe 0.5 0.8 0.5 0.2 --duration 350
+python host/xiao_client.py tap SPACE --mods CMD
+
+# 2. BLE GATT / 局域网 HTTP 客户端
+python host/xiao_ble_cli.py scan
+python host/xiao_ble_cli.py status
+python host/xiao_ble_cli.py --http 192.168.144.1 click-at 0.5 0.5
+
+# 3. PC 屏幕采集工具
+python -m vision.screen_capture targets --all
+python -m vision.screen_capture window --title UxPlay
+python -m vision.screen_capture android
+```
