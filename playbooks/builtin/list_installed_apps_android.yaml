@@ -1,0 +1,30 @@
+id: list-installed-apps-android
+title: 获取 Android 已安装应用清单
+platform: android
+execution_mode: adb_command
+summary: 通过 ADB 枚举设备已安装的第三方或全部应用包名；无 ADB 连接时回退桌面/抽屉截屏浏览。
+triggers:
+  - 获取当前已安装app清单
+  - 查看已安装应用
+  - 列出手机上的app
+  - list installed apps
+  - installed packages
+preconditions:
+  - 目标 Android 手机已通过 USB 或无线 ADB 连接到电脑
+steps:
+  - action: android_list_apps
+    args:
+      third_party_only: true
+    note: 优先通过 adb shell pm list packages -3 直接精确获取第三方应用包名列表
+  - action: android_list_apps
+    args:
+      third_party_only: false
+    note: 若用户需要包含系统内置应用，改设 third_party_only=false
+pitfalls:
+  - 若 android_list_apps 返回未连接设备，检查 USB 调试或使用 capture_screen + 上滑打开应用抽屉分页截屏汇总（注意向用户说明无 ADB 时仅靠视觉扫描可能耗时且不完整）
+source: builtin
+confidence: high
+success_count: 1
+fail_count: 0
+last_used_at: ""
+updated_at: "2026-12-04T00:00:00+08:00"

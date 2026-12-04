@@ -1,0 +1,34 @@
+id: open-app-android
+title: 查找并启动 Android 应用
+platform: android
+execution_mode: adb_command
+summary: 先通过 ADB 包名关键字检索目标应用包名，再直接调用 LAUNCHER Intent 启动。
+triggers:
+  - 打开Android应用
+  - 启动安卓app
+  - open android app
+  - launch android app
+preconditions:
+  - 目标 Android 设备已连接 ADB
+steps:
+  - action: android_list_apps
+    args:
+      keyword: "<keyword>"
+      third_party_only: true
+    note: 按应用关键字过滤精确包名
+  - action: android_launch_app
+    args:
+      package: "<package_name>"
+    note: 直接拉起对应包名的主界面
+  - action: capture_screen
+    args:
+      source: android
+    note: 截屏确认应用已进入前台
+pitfalls:
+  - 部分系统预装应用需要 third_party_only=false 才能搜到包名
+source: builtin
+confidence: medium
+success_count: 0
+fail_count: 0
+last_used_at: ""
+updated_at: "2026-12-04T00:00:00+08:00"

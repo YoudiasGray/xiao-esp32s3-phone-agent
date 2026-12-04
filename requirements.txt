@@ -1,0 +1,10 @@
+mcp>=1.6.0
+PyYAML>=6.0
+bleak>=2.0.0
+pyserial>=3.5
+requests>=2.31.0
+Pillow>=10.0.0
+opencv-python>=4.8.0
+numpy>=1.26.0
+pywin32>=306; sys_platform == "win32"
+PySide6>=6.7.0
