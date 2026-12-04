@@ -1,0 +1,31 @@
+# Python & Virtual Environments
+.pio-venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PlatformIO / Firmware Build
+firmware/.pio/
+.vscode/
+*.bin
+*.elf
+
+# Android Gradle & Local SDK
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/*.iml
+android-app/app/*.iml
+android-app/.idea/
+
+# Local Diagnostics, Reports, and Binary Releases
+diagnostics/raw/
+reports/
+releases/*.apk
+
+# OS / Logs
+.DS_Store
+Thumbs.db
+*.log

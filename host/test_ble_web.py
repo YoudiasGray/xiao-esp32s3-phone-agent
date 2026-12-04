@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""End-to-end verification for streamlined BLE 3-slot HID + Wi-Fi Web API firmware."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import sys
+import time
+
+from xiao_ble_cli import XiaoBleClient, scan_xiao_devices
+from xiao_client import XiaoClient, wait_for_xiao_port
+
+BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
+OUT_PATH = BASE_DIR / "diagnostics" / "raw" / "ble_web_selftest.json"
+
+
+def wait_ping_serial(preferred: str = "COM7", retries: int = 20) -> tuple[str, dict]:
+    last_err: Exception | None = None
+    for _ in range(retries):
+        try:
+            port = wait_for_xiao_port(timeout=4.0, preferred=preferred)
+            with XiaoClient(port=port) as client:
+                res = client.request("ping", timeout=2.5)
+                if res.get("ok"):
+                    return port, res
+        except Exception as exc:
+            last_err = exc
+        time.sleep(0.5)
+    raise RuntimeError(f"Serial ping failed: {last_err}")
+
+
+async def verify_ble_air() -> dict:
+    devs = await scan_xiao_devices(timeout=6.0)
+    assert any(d["name"] == "XIAO-HID-S1" for d in devs), f"XIAO-HID-S1 not in BLE scan: {devs}"
+    async with XiaoBleClient(target="XIAO-HID-S1") as ble:
+        cfg = await ble.request("config_get")
+        wscan = await ble.request("wifi_scan", max_results=10, timeout=20.0)
+    assert cfg.get("ok") is True and cfg.get("ble_slot") == 1
+    assert wscan.get("ok") is True and wscan.get("total_found", 0) > 0
+    return {"scan": devs, "ble_config_get": cfg, "ble_wifi_scan_count": wscan["total_found"]}
+
+
+def main() -> int:
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    report: dict = {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S %z"), "checks": {}}
+
+    print("[1/4] Checking COM7 serial ping & config_get...")
+    port, ping_res = wait_ping_serial("COM7")
+    report["serial_port"] = port
+    report["checks"]["serial_ping"] = ping_res
+    assert ping_res.get("fw") == "xiao-s3-plus-ble-web"
+
+    need_slot_reset = False
+    with XiaoClient(port=port) as client:
+        cfg = client.request("config_get")
+        need_slot_reset = (cfg.get("ble_slot") != 1)
+        if need_slot_reset:
+            print(f"Switching NVS ble_slot from {cfg.get('ble_slot')} -> 1...")
+            client.request("set_slot", slot=1)
+    if need_slot_reset:
+        time.sleep(3.5)
+        port, _ = wait_ping_serial("COM7")
+    if port != report["serial_port"]:
+        report["serial_port"] = port
+
+    with XiaoClient(port=port) as client:
+        cfg = client.request("config_get")
+        report["checks"]["serial_config_get"] = cfg
+        assert cfg.get("ok") is True
+        assert cfg.get("ble_slot") == 1 and cfg.get("ble_name") == "XIAO-HID-S1"
+        assert cfg.get("ble_advertising") is True
+        assert cfg.get("psram_found") is True and cfg.get("psram_size", 0) >= 8 * 1024 * 1024
+        assert cfg.get("flash_size") == 16 * 1024 * 1024
+        slots = cfg.get("slots", [])
+        assert len({s["ble_addr"] for s in slots}) == 3
+
+        print("[2/4] Serial wifi_scan...")
+        wscan = client.request("wifi_scan", max_results=12, timeout=20.0)
+        report["checks"]["serial_wifi_scan"] = wscan
+        assert wscan.get("ok") is True and wscan.get("total_found", 0) > 0
+
+    print("[3/4] Live PC BLE GATT scan + config_get + wifi_scan...")
+    ble_res = asyncio.run(verify_ble_air())
+    report["checks"]["ble_air"] = ble_res
+
+    print("[4/4] Verifying BLE advertising automatically resumed after disconnect...")
+    post_ble = {}
+    with XiaoClient(port=port) as client:
+        for _ in range(16):
+            post_ble = client.request("ble_status")
+            if post_ble.get("ble_connected") is False and post_ble.get("ble_advertising") is True:
+                break
+            time.sleep(0.5)
+        report["checks"]["post_disconnect_ble_status"] = post_ble
+        assert post_ble.get("ble_advertising") is True, f"Advertising not resumed: {post_ble}"
+
+    OUT_PATH.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(
+        f"BLE_WEB ALL CHECKS PASSED -> port={port}, fw={ping_res['fw']}, "
+        f"slot1={cfg['ble_name']} ({cfg['slots'][0]['ble_addr']}), "
+        f"wifi_aps={wscan['total_found']}, advertising={post_ble['ble_advertising']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
