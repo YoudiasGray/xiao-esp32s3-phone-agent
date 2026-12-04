@@ -1,138 +1,77 @@
-# XIAO ESP32S3 Plus Phone Agent (`xiao-esp32s3-phone-agent`)
+# XIAO ESP32S3 Phone Agent (`xiao-esp32s3-phone-agent`)
 
-AI 驱动手机自动化控制硬件平台：基于 **Seeed Studio XIAO ESP32S3 Plus**（8MB OPI PSRAM + 16MB Flash）打造高可靠 **3 槽位 BLE 复合键鼠 + Wi-Fi Web 控制台 / REST API + BLE GATT 配网桥接**，配合桌面端 GUI/CLI 与 Android 配套 App，为 **Claude / Codex / Gemini** 提供跨 **iOS & Android** 的通用物理执行能力（“手”）。
-
----
-
-## 核心特性
-
-- **ESP32-S3 Plus 固件（`firmware/`）**
-  - **BLE 复合 HID（NimBLE 2.6.0）**：同时模拟标准键盘 + **绝对坐标鼠标（`0..32767` / 归一化 `0.0..1.0`）**，兼容 iOS 辅助触控（`AssistiveTouch`）与 Android 指针操作，内置平滑滑动防误触惯性、相对移动兼容与 `Slot 1 / 2 / 3` 独立随机静态 MAC 地址（`XIAO-HID-S1` ~ `S3`）。
-  - **BLE 广播看门狗**：断开连接或空闲未连接时自动确保广播在线。
-  - **Wi-Fi 配网 + AP 兜底**：支持 STA 连接路由器（带断开退避与原因码诊断，及 `http://xiao-hid.local` mDNS）；未配网或户外无路由器时自动拉起热点 `XIAO-S3-Setup`（默认密码 `12345678`，固定网关 `192.168.144.1`）。
-  - **板载 Web 控制台 & REST API**：内置自适应单页控制台（`/`）以及 `/api/status`、`/api/wifi/*`、`/api/ble/*`、`/api/hid/*`、`/api/cmd` 接口。
-  - **固定硬件串口（USB-Serial/JTAG）**：JSON-line 协议实时控制与自检。
-- **PC 桌面工具与 CLI（`host/`）**
-  - `xiao_desktop_gui.py` / `launch_gui.bat`：PySide6 桌面控制台（支持 BLE 无线 / 局域网 HTTP / USB 串口三通道、触控板、Wi-Fi 配网、槽位管理）。
-  - `xiao_ble_cli.py`：跨蓝牙 BLE GATT & 局域网 HTTP 的命令行控制器。
-  - `xiao_client.py` / `test_ble_web.py`：串口客户端与端到端自动化自检脚本。
-- **PC 端屏幕感知（`vision/`）**
-  - `screen_capture.py`：支持 Android ADB 直接截屏（`adb exec-out screencap -p`）与 Windows 投屏窗口抓取（`UxPlay` / `scrcpy` / `AirServer` / `LonelyScreen` 等），内置黑边自动裁切，使画面精确对齐 BLE 绝对坐标（`0.0..1.0`）。
-  - 详细配置见 [docs/screen_capture_setup.md](docs/screen_capture_setup.md)。
-- **AI 统一 MCP Server & 自学习经验库（`mcp_server/` + `playbooks/`）**
-  - `python -m mcp_server.server`：面向 **Claude Code / Codex / Gemini** 提供 19 个标准 MCP 工具与工作流 Prompt（`phone_agent_workflow`），串联“手 / 眼 / ADB / Playbook 沉淀”闭环。
-  - **越用越聪明机制**：遇到未知自然语言任务时主动反馈询问方式，待用户教导或执行验证通过后通过 `playbook_learn` / `playbook_record_outcome` 自动持久化到本地 `playbooks/local/`（已在 `.gitignore` 中隐私隔离）。
-  - 行为规范见 [AGENTS.md](AGENTS.md)，三大 CLI 接入说明见 [docs/mcp_setup.md](docs/mcp_setup.md)。
-- **Android 配套配置端 App（`android-app/`）**
-  - 专为无 PC 户外/充电宝场景设计：通过 BLE GATT 连接芯片完成 Wi-Fi 搜索配网、查看局域网 IP、跳转 Web 控制台、切换槽位以及触控板键鼠验证（带定制三角互联芯片图标与编译版本号展示）。
+AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 / XIAO ESP32S3 Plus** 打造高可靠 **3 槽位 BLE 绝对坐标复合键鼠 + Wi-Fi Web 控制台 / REST API + PC 投屏/ADB 视觉感知 + 自学习 Playbook MCP Server**，让 **Antigravity / Claude Code / Codex CLI / Gemini CLI** 直接听懂自然语言操控 **iPhone（免越狱）& Android**，并在交互中越用越聪明。
 
 ---
 
-## 目录结构
+## 一、核心亮点
+
+1. **双板型零源码编译可用产物（GitHub Releases 自动发布）**
+   - 每次修改 [VERSION](VERSION) 或打 `v*` Tag，GitHub Actions 自动构建并发布两套即刷 `*-factory.bin` 固件：
+     - **Seeed Studio XIAO ESP32S3（8MB Flash）**：`xiao-phone-agent-<tag>-xiao-esp32s3-factory.bin`
+     - **Seeed Studio XIAO ESP32S3 Plus（16MB Flash）**：`xiao-phone-agent-<tag>-xiao-esp32s3-plus-factory.bin`
+2. **ESP32-S3 BLE 绝对坐标“手”（`firmware/`）**
+   - BLE 复合 HID：Boot 键盘 + **绝对坐标指针（`0..32767` / 归一化 `0.0..1.0`）**，兼容 iOS **辅助触控（AssistiveTouch）** 分离移动与按压时序、平滑滑动防惯性、`Slot 1/2/3` 独立蓝牙 MAC、广播看门狗与 `XIAO-S3-Setup`（`192.168.144.1`）Wi-Fi 兜底控制台。
+3. **PC 端屏幕感知“眼”（`vision/`）**
+   - Android `adb exec-out screencap -p` 无损截屏 + Windows `UxPlay` / `scrcpy` / `AirServer` 等投屏窗口抓取与黑边自动裁切。
+4. **统一 MCP Server & “不懂就问 → 教一次 → 越用越聪明”（`mcp_server/` + `playbooks/`）**
+   - 通过 `python -m mcp_server.server` 暴露 19 个 MCP 工具与 `phone_agent_workflow` Prompt；未命中操作方案时主动向用户反馈并询问，用户告知或执行验证后通过 `playbook_learn` 自动持久化到本地 `playbooks/local/`（隐私隔离不入库）。
+5. **跨端 AI Skill & Android 配套端（`.agents/` / `.claude/` / `android-app/`）**
+   - 开箱支持 Antigravity、Codex CLI 与 Claude Code 自动发现 Skill，并提供 `scripts/install_skill.py` 一键安装到用户全局配置。
+
+---
+
+## 二、30 秒快速上手
+
+1. **刷入固件**：在 [GitHub Releases](https://github.com/YoudiasGray/xiao-esp32s3-phone-agent/releases) 下载对应板型的 `*-factory.bin`（`0x0` 一行 `esptool` 烧录），或用 `pio run -d firmware -e xiao_esp32s3_plus -t upload`。
+2. **连接手机**：手机蓝牙配对 `XIAO-HID-S1`（iPhone 需打开 **辅助触控 AssistiveTouch**），并开启 AirPlay / ADB（详见 [docs/screen_capture_setup.md](docs/screen_capture_setup.md)）。
+3. **装依赖与 Skill**：
+   ```bash
+   pip install -r requirements.txt
+   python scripts/install_skill.py --target all --scope user
+   ```
+4. **接入 MCP Server**：按 [docs/mcp_setup.md](docs/mcp_setup.md) 将 `python -m mcp_server.server` 加入 Claude Code / Codex / Gemini 配置，直接用自然语言发号施令。
+
+---
+
+## 三、文档导航
+
+| 文档 | 目标读者 | 内容概览 |
+| --- | --- | --- |
+| [docs/installation.md](docs/installation.md) | 终端用户 / 部署者 | XIAO ESP32S3 与 Plus 固件烧录、手机蓝牙与辅助触控设置、PC 依赖与 Skill 安装排查 |
+| [docs/ai_usage_guide.md](docs/ai_usage_guide.md) | **AI Agent 加载用** | 自然语言决策树、归一化坐标系、Android vs iOS 策略、“不懂就问 → 沉淀 Playbook”规范 |
+| [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) / [GEMINI.md](GEMINI.md) | Codex / Claude / Gemini | 仓库根目录自动加载的行为准则入口 |
+| [docs/mcp_setup.md](docs/mcp_setup.md) | Claude / Codex / Gemini 用户 | 三大客户端 MCP JSON/TOML 配置模板、环境变量与自然语言实战示例 |
+| [docs/screen_capture_setup.md](docs/screen_capture_setup.md) | PC 端投屏配置 | Windows 下 `UxPlay` / 免编译 AirPlay 接收端与 `adb` / `scrcpy` 抓帧配置 |
+| [docs/api_reference.md](docs/api_reference.md) | 开发者 / 集成方 | HTTP REST API、串口 & BLE GATT 协议、19 个 MCP 工具定义、Playbook YAML Schema 与 CLI 速查 |
+| [docs/architecture.md](docs/architecture.md) | 架构与贡献者 | 整体架构图、3 槽位蓝牙 MAC 隔离、Wi-Fi 退避状态机与记忆演化机制 |
+| [docs/development.md](docs/development.md) | 贡献者 / 维护者 | PR 分支规范、双板固件编译、`VERSION`/Tag 自动发版机制与隐私自查 |
+
+---
+
+## 四、目录结构
 
 ```text
-├── firmware/                  # PlatformIO (pioarduino Arduino Core 3.x) ESP32-S3 固件
-│   ├── platformio.ini
-│   └── src/
-│       ├── main.cpp           # BLE HID + GATT Config + Wi-Fi/mDNS + WebServer
-│       └── web_ui.h           # 板载中文 Web 控制台
-├── host/                      # PC 端 Python 控制器与自检脚本
-│   ├── xiao_desktop_gui.py    # PySide6 桌面 GUI 控制台
-│   ├── xiao_ble_cli.py        # BLE GATT / HTTP CLI
-│   ├── xiao_client.py         # USB 串口 JSON-line 客户端
-│   ├── test_ble_web.py        # 串口 + PC 蓝牙空口端到端验证
-│   └── launch_gui.bat
-├── vision/                    # PC 端屏幕感知（ADB + AirPlay/投屏窗口抓取与黑边裁切）
-│   ├── __init__.py
-│   ├── screen_capture.py
-│   └── test_screen_capture.py
-├── mcp_server/                # 面向 Claude / Codex / Gemini 的统一 MCP Server
-│   ├── __init__.py
-│   ├── server.py
-│   ├── playbook_store.py      # 中文/英文 Playbook 检索、沉淀与置信度反馈引擎
-│   ├── transport.py           # Serial / HTTP / BLE 多通道传输桥接
-│   ├── android_tools.py       # ADB 已安装应用、前台包名与启动工具
-│   └── test_mcp_server.py
+├── .github/workflows/         # ci.yml (PR/Push 检查) & release.yml (自动打包双板固件)
+├── .agents/skills/            # Antigravity & Codex 跨端 Skill
+├── .claude/skills/            # Claude Code 镜像 Skill
+├── VERSION                    # 统一固件版本号（修改并合入 main 即自动发版）
+├── firmware/                  # PlatformIO 源码 (xiao_esp32s3 & xiao_esp32s3_plus 双环境)
+├── mcp_server/                # 统一 MCP Server、Playbook 自学习引擎、Transport 与 ADB 工具
+├── vision/                    # PC 端屏幕感知（ADB + AirPlay/投屏窗口抓帧与黑边自动裁切）
+├── host/                      # PC 桌面 PySide6 控制台、串口/BLE/HTTP CLI 与真机自检脚本
 ├── playbooks/
 │   ├── builtin/               # 公共基线 Playbook 模板
-│   └── local/                 # 用户本地沉淀的私人 Playbook（.gitignore 隔离）
-├── docs/
-│   ├── mcp_setup.md           # Claude / Codex / Gemini MCP 接入与自学习指南
-│   └── screen_capture_setup.md # iPhone AirPlay (UxPlay) & Android 投屏抓帧配置指南
-├── AGENTS.md                  # AI 自然语言执行与不懂就问自学习行为准则
-├── requirements.txt
+│   └── local/                 # 用户本地私人 Playbook（.gitignore 排除）
+├── scripts/install_skill.py   # 一键安装/校验 Antigravity / Codex / Claude Skill
 ├── android-app/               # Kotlin Android 配套配置 App
-│   ├── tools/generate_icon.py
-│   └── app/
-└── diagnostics/               # 免烧录硬件 ROM/eFuse/Flash 只读诊断脚本
-    └── verify_device.py
+├── diagnostics/               # 只读芯片 ROM/eFuse/Flash 诊断脚本
+└── docs/                      # 安装、AI 指导、MCP、投屏、架构、API 与开发文档
 ```
 
 ---
 
-## 快速开始
-
-### 1. 编译烧录固件
-```powershell
-pio run -d firmware -t upload
-```
-
-### 2. 运行端到端自检（串口 + PC 蓝牙）
-```powershell
-python host/test_ble_web.py
-```
-
-### 3. 启动桌面端 GUI、屏幕采集或 Android App
-- **PC 桌面端**：运行 `host/launch_gui.bat`（或 `python host/xiao_desktop_gui.py`）
-- **屏幕采集（“眼”）**：
-  ```powershell
-  python -m vision.screen_capture targets
-  python -m vision.screen_capture window --title UxPlay
-  python -m vision.screen_capture android
-  ```
-- **MCP Server（Claude / Codex / Gemini 接入）**：
-  ```powershell
-  pip install -r requirements.txt
-  python -m mcp_server.server
-  ```
-  完整接入配置见 [docs/mcp_setup.md](docs/mcp_setup.md)。
-- **Android 端**：在 `android-app/` 配置 `local.properties`（`sdk.dir=...`）后执行 `gradle assembleDebug`
-
----
-
-## HTTP API 速览
-
-- `GET /api/status`：获取固件版本、芯片温度、PSRAM、Wi-Fi/AP IP、BLE 连接与 3 槽位状态
-- `GET /api/wifi/scan`：扫描附近 2.4GHz Wi-Fi
-- `POST /api/wifi/connect`：`{"ssid":"...","password":"..."}`
-- `POST /api/ble/slot`：`{"slot":1}`（切换并重启至指定槽位）
-- `POST /api/hid/mouse/move`：`{"dx":80,"dy":40,"wheel":0}`
-- `POST /api/hid/mouse/goto`：`{"x":0.5,"y":0.5}`（归一化绝对定位）
-- `POST /api/hid/tap`：`{"x":0.5,"y":0.5,"button":"left","count":1}`（兼容 iOS AssistiveTouch 分包移动与按压）
-- `POST /api/hid/long_press`：`{"x":0.5,"y":0.5,"ms":700}`
-- `POST /api/hid/swipe`：`{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350}`
-- `POST /api/hid/mouse/click`：`{"button":"left","count":1}`
-- `POST /api/hid/mouse/drag`：`{"dx":0,"dy":-200,"steps":12}`
-- `POST /api/hid/key/text`：`{"text":"Hello"}`
-- `POST /api/hid/key/tap`：`{"key":"ENTER","mods":["CMD"]}`
-- `POST /api/hid/batch`：批量执行多步动作与 `wait`
-
----
-
-## 研发路线（Roadmap）
-
-1. [x] **Track 1 — “手”执行增强**：已合入绝对坐标 BLE HID 指针（`0..32767` / 归一化 `0.0..1.0`）与 `mouse_goto` / `tap` / `long_press` / `swipe`。
-2. [x] **Track 2 — “眼”屏幕感知**：已合入 PC 端屏幕采集模块（`vision/screen_capture.py`，支持 Android ADB + Windows 投屏窗口抓取与黑边自动裁切），配置见 `docs/screen_capture_setup.md`。
-3. [x] **MCP Server 统一接入**：已合入 `mcp_server/server.py` 与自学习 `PlaybookStore` 记忆沉淀引擎，支持 Claude / Codex / Gemini 自然语言闭环控制。
-
----
-
-## 致谢（Attribution）
+## 五、致谢与规范
 
 - BLE 绝对坐标指针 HID 报文设计与 iOS `AssistiveTouch` 分离移动/按压及平滑滑动时序参考自 [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan（MIT License）。
-
----
-
-## 协作工作流规范
-
-- **禁止直接向 `main` 分支推送代码**；所有功能迭代、修复与文档更新均需在独立分支开发，并通过 **Pull Request** 审核合并进入 `main`。
+- 仓库工作流严格禁止直推 `main`，所有改动需经由独立功能分支与 Pull Request 合并。

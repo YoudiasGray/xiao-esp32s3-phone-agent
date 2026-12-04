@@ -1,6 +1,10 @@
 # XIAO ESP32S3 Plus Phone Agent — AI 操控与自学习工作准则
 
-本仓库通过 **MCP Server**（`python -m mcp_server.server`）向 **Claude Code / Codex / Gemini CLI** 提供物理控制手机的“手”（BLE 绝对坐标键鼠 HID + Android ADB）与“眼”（Android 截屏 + iPhone/投屏窗口抓帧）以及 **Playbook 知识库沉淀能力**。
+本仓库通过 **MCP Server**（`python -m mcp_server.server`）、跨端 **Skill**（`.agents/skills/xiao-phone-agent/SKILL.md`）与详细上下文手册（[docs/ai_usage_guide.md](docs/ai_usage_guide.md)）向 **Antigravity / Codex CLI / Claude Code / Gemini CLI** 提供物理控制手机的“手”（BLE 绝对坐标键鼠 HID + Android ADB）与“眼”（Android 截屏 + iPhone/投屏窗口抓帧）以及 **Playbook 经验沉淀能力**。
+
+## 必读参考
+- 完整操作准则、坐标系与 Playbook 沉淀协议：[docs/ai_usage_guide.md](docs/ai_usage_guide.md)
+- 按需加载技能文件：[`.agents/skills/xiao-phone-agent/SKILL.md`](.agents/skills/xiao-phone-agent/SKILL.md)
 
 ## 核心工作闭环（每次处理自然语言需求必须遵守）
 
@@ -14,5 +18,5 @@
    - 每次按 Playbook 执行任务结束，调用 `playbook_record_outcome(playbook_id, success, note, new_pitfall)` 积累成功次数与避坑经验，使系统越用越聪明。
 4. **安全护栏**：
    - 遇到付款、转账、卸载/删除重要数据、修改账号密码、向外部联系人发消息的最后确认按钮前，必须先停下来向用户确认。
-5. **公共仓库隐私纪律**：
-   - 本项目仓库对外公开，切勿向 `playbooks/builtin/`、`README.md` 或代码里写入个人 Wi-Fi、本机绝对用户名路径、代理 IP 或真实隐私账号信息；个人教导经验只保存在 `playbooks/local/`。
+5. **研发协作与隐私纪律**：
+   - 禁止直接向 `main` 分支推送代码，一律通过功能分支 + PR 合入；禁止将个人 Wi-Fi、本机绝对用户名路径、代理 IP 或真实隐私信息写入公共仓库（个人教导经验只保存在 `playbooks/local/`）。

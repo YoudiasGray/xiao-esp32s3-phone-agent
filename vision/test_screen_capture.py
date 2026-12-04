@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 
 from PIL import Image, ImageDraw
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QApplication, QWidget
+
+try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QPainter
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    HAS_PYSIDE6 = True
+except ImportError:
+    Qt = None  # type: ignore[assignment]
+    QColor = None  # type: ignore[assignment]
+    QPainter = None  # type: ignore[assignment]
+    QApplication = None  # type: ignore[assignment]
+    QWidget = object  # type: ignore[assignment,misc]
+    HAS_PYSIDE6 = False
 
 from vision.screen_capture import (
     capture_window,
@@ -57,6 +69,7 @@ class ScreenCaptureTests(unittest.TestCase):
         devices = list_android_devices()
         self.assertIsInstance(devices, list)
 
+    @unittest.skipUnless(sys.platform == "win32" and HAS_PYSIDE6, "Requires Windows desktop and PySide6")
     def test_live_win32_window_capture_and_autocrop(self) -> None:
         app = QApplication.instance() or QApplication([])
         widget = _SelfTestWindow()

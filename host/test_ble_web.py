@@ -80,6 +80,9 @@ def main() -> int:
         cfg = client.request("config_get")
         report["checks"]["serial_config_get"] = cfg
         assert cfg.get("ok") is True
+        expected_ver = (BASE_DIR / "VERSION").read_text(encoding="utf-8").strip()
+        assert cfg.get("fw_version") == expected_ver, f"fw_version mismatch: {cfg.get('fw_version')}"
+        assert cfg.get("board_variant") == "xiao-esp32s3-plus", f"board_variant: {cfg.get('board_variant')}"
         assert cfg.get("ble_slot") == 1 and cfg.get("ble_name") == "XIAO-HID-S1"
         assert cfg.get("hid_pointer_mode") == "absolute"
         assert "abs_x" in cfg and "abs_y" in cfg
