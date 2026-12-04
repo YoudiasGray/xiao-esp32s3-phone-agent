@@ -151,6 +151,30 @@ def main(argv: list[str] | None = None) -> int:
     p_move.add_argument("dy", type=int)
     p_move.add_argument("--wheel", type=int, default=0)
 
+    p_goto = sub.add_parser("goto")
+    p_goto.add_argument("x", type=float)
+    p_goto.add_argument("y", type=float)
+
+    p_click_at = sub.add_parser("click-at")
+    p_click_at.add_argument("x", type=float)
+    p_click_at.add_argument("y", type=float)
+    p_click_at.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_click_at.add_argument("--count", type=int, default=1)
+
+    p_lpress = sub.add_parser("long-press")
+    p_lpress.add_argument("x", type=float)
+    p_lpress.add_argument("y", type=float)
+    p_lpress.add_argument("--ms", type=int, default=700)
+    p_lpress.add_argument("--button", choices=["left", "right", "middle"], default="left")
+
+    p_swipe = sub.add_parser("swipe")
+    p_swipe.add_argument("x1", type=float)
+    p_swipe.add_argument("y1", type=float)
+    p_swipe.add_argument("x2", type=float)
+    p_swipe.add_argument("y2", type=float)
+    p_swipe.add_argument("--duration", type=int, default=350)
+    p_swipe.add_argument("--button", choices=["left", "right", "middle"], default="left")
+
     p_click = sub.add_parser("click")
     p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
     p_click.add_argument("--count", type=int, default=1)
@@ -204,6 +228,23 @@ def main(argv: list[str] | None = None) -> int:
             res = client.request("rename_slot", slot=args.slot, name=args.name)
         elif args.action == "move":
             res = client.request("mouse_move", dx=args.dx, dy=args.dy, wheel=args.wheel)
+        elif args.action == "goto":
+            res = client.request("mouse_goto", x=args.x, y=args.y)
+        elif args.action == "click-at":
+            res = client.request("tap", x=args.x, y=args.y, button=args.button, count=args.count)
+        elif args.action == "long-press":
+            res = client.request("long_press", x=args.x, y=args.y, ms=args.ms, button=args.button, timeout=20.0)
+        elif args.action == "swipe":
+            res = client.request(
+                "swipe",
+                x1=args.x1,
+                y1=args.y1,
+                x2=args.x2,
+                y2=args.y2,
+                duration_ms=args.duration,
+                button=args.button,
+                timeout=20.0,
+            )
         elif args.action == "click":
             res = client.request("mouse_click", button=args.button, count=args.count)
         elif args.action == "drag":

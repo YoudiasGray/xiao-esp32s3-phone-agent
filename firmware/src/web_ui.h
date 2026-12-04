@@ -88,6 +88,19 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     <h2>4. 键鼠实时测试台</h2>
     <div id="pad">在此区域滑动控制指针 / 轻点左键单击</div>
     <div class="row">
+      <input id="absX" type="number" step="0.05" min="0" max="1" value="0.5" placeholder="X (0~1)">
+      <input id="absY" type="number" step="0.05" min="0" max="1" value="0.5" placeholder="Y (0~1)">
+      <button onclick="sendAbs('mouse_goto')">定位 (Goto)</button>
+      <button class="ok" onclick="sendAbs('tap')">精准点击 (Tap)</button>
+      <button class="sec" onclick="sendAbs('long_press', {ms:700})">长按 700ms</button>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="sendCmd({cmd:'swipe',x1:0.5,y1:0.8,x2:0.5,y2:0.2,duration_ms:350})">绝对上滑</button>
+      <button class="sec" onclick="sendCmd({cmd:'swipe',x1:0.5,y1:0.2,x2:0.5,y2:0.8,duration_ms:350})">绝对下滑</button>
+      <button class="sec" onclick="sendCmd({cmd:'swipe',x1:0.85,y1:0.5,x2:0.15,y2:0.5,duration_ms:350})">绝对左滑</button>
+      <button class="sec" onclick="sendCmd({cmd:'swipe',x1:0.15,y1:0.5,x2:0.85,y2:0.5,duration_ms:350})">绝对右滑</button>
+    </div>
+    <div class="row">
       <button onclick="sendCmd({cmd:'mouse_click',button:'left'})">左键</button>
       <button class="sec" onclick="sendCmd({cmd:'mouse_click',button:'right'})">右键</button>
       <button class="sec" onclick="sendCmd({cmd:'mouse_drag',dx:0,dy:-180,steps:12})">上滑</button>
@@ -147,6 +160,7 @@ async function refreshStatus() {
       ['设备名称 / mDNS', (d.ble_name || '-') + ' / http://' + (d.mdns || 'xiao-hid') + '.local'],
       ['Wi-Fi 状态 / IP', wifiText],
       ['热点兜底 (AP)', d.ap_active ? (d.ap_ssid + ' (' + d.ap_ip + ')') : '已关闭'],
+      ['指针模式 / 坐标', (d.hid_pointer_mode || 'absolute') + ' (' + (d.abs_x ?? '-') + ', ' + (d.abs_y ?? '-') + ')'],
       ['芯片 / PSRAM / 温度', (d.chip_model || '-') + ' | PSRAM ' + Math.round((d.psram_free || 0) / 1024) + ' KB | ' + (d.temp_c || '-') + ' °C'],
     ];
     $('statusGrid').innerHTML = kvs.map(([k, v]) => `<div class="kv"><b>${k}</b>${v}</div>`).join('');
@@ -213,6 +227,12 @@ function sendText() {
   const t = $('txt').value;
   if (!t) return;
   sendCmd({cmd: 'key_text', text: t});
+}
+
+function sendAbs(cmd, extra = {}) {
+  const x = parseFloat($('absX').value);
+  const y = parseFloat($('absY').value);
+  sendCmd({cmd, x: Number.isFinite(x) ? x : 0.5, y: Number.isFinite(y) ? y : 0.5, ...extra});
 }
 
 (() => {

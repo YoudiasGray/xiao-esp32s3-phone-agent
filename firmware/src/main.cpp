@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <cmath>
 #include <esp_chip_info.h>
 #include <esp_mac.h>
 #include <esp_system.h>
@@ -29,9 +30,10 @@ static const char* CFG_SVC_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 static const char* CFG_RX_UUID  = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 static const char* CFG_TX_UUID  = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 
-// Composite HID Report Map:
+// Composite HID Report Map (adapted from ESP32 iPhone Agent by Henry Yuan,
+// https://github.com/onehumanbeing/esp32-iphone-agent, MIT License):
 //   Report ID 1: Standard 8-byte Boot Keyboard + 1-byte LED Output
-//   Report ID 2: Relative Mouse (3 buttons, X, Y, Wheel)
+//   Report ID 2: 6-byte Absolute Mouse (3 buttons, X/Y 0..32767, Relative Wheel)
 static const uint8_t HID_REPORT_MAP[] = {
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
@@ -43,13 +45,16 @@ static const uint8_t HID_REPORT_MAP[] = {
     0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
     0xC0,
 
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01,
-    0xA1, 0x00, 0x85, 0x02,
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02,
+    0x09, 0x01, 0xA1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00,
-    0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
-    0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
-    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
+    0x95, 0x05, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00,
+    0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46, 0xFF, 0x7F,
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00,
+    0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xC0, 0xC0
 };
 
@@ -62,6 +67,10 @@ static String cfgWifiPass = "";
 static String cfgApiToken = "";
 
 // Runtime state
+static constexpr int32_t ABS_MAX = 32767;
+static constexpr int32_t REL_TO_ABS_SCALE = 50;
+static int32_t currentAbsX = 16384;
+static int32_t currentAbsY = 16384;
 static bool ledState = false;
 static uint8_t currentMouseButtons = 0;
 static bool mdnsStarted = false;
@@ -253,7 +262,7 @@ static void initBleStack() {
     outputKbd = pHid->getOutputReport(1);
     inputMouse = pHid->getInputReport(2);
     pHid->setManufacturer("Seeed Studio");
-    pHid->setPnp(0x02, 0x2886, 0x0056, 0x0300);
+    pHid->setPnp(0x02, 0x2886, 0x0056, 0x0301);
     pHid->setHidInfo(0x00, 0x02);
     pHid->setReportMap(const_cast<uint8_t*>(HID_REPORT_MAP), sizeof(HID_REPORT_MAP));
     pHid->setBatteryLevel(100);
@@ -298,11 +307,25 @@ static void sendBleNotifyJson(const String& jsonStr) {
     }
 }
 
-static void sendMouseReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
-    uint8_t report[4] = {
+static int32_t normToAbs(double v) {
+    if (v < 0.0) v = 0.0;
+    if (v > 1.0) v = 1.0;
+    return static_cast<int32_t>(lround(v * ABS_MAX));
+}
+
+static void sendAbsMouseReport(uint8_t buttons, int32_t x, int32_t y, int8_t wheel) {
+    int32_t cx = constrain(x, 0, ABS_MAX);
+    int32_t cy = constrain(y, 0, ABS_MAX);
+    currentAbsX = cx;
+    currentAbsY = cy;
+    uint16_t ux = static_cast<uint16_t>(cx);
+    uint16_t uy = static_cast<uint16_t>(cy);
+    uint8_t report[6] = {
         static_cast<uint8_t>(buttons & 0x07),
-        static_cast<uint8_t>(dx),
-        static_cast<uint8_t>(dy),
+        static_cast<uint8_t>(ux & 0xFF),
+        static_cast<uint8_t>((ux >> 8) & 0xFF),
+        static_cast<uint8_t>(uy & 0xFF),
+        static_cast<uint8_t>((uy >> 8) & 0xFF),
         static_cast<uint8_t>(wheel),
     };
     inputMouse->setValue(report, sizeof(report));
@@ -310,19 +333,30 @@ static void sendMouseReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
 }
 
 static void moveMouseChunked(uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel) {
-    if (dx == 0 && dy == 0 && wheel == 0) {
-        sendMouseReport(buttons, 0, 0, 0);
+    int32_t tx = constrain(currentAbsX + dx * REL_TO_ABS_SCALE, 0, ABS_MAX);
+    int32_t ty = constrain(currentAbsY + dy * REL_TO_ABS_SCALE, 0, ABS_MAX);
+    if (wheel == 0) {
+        sendAbsMouseReport(buttons, tx, ty, 0);
         return;
     }
-    while (dx != 0 || dy != 0 || wheel != 0) {
-        int8_t sx = static_cast<int8_t>(constrain(dx, -127, 127));
-        int8_t sy = static_cast<int8_t>(constrain(dy, -127, 127));
+    sendAbsMouseReport(buttons, tx, ty, static_cast<int8_t>(constrain(wheel, -127, 127)));
+    wheel -= constrain(wheel, -127, 127);
+    while (wheel != 0) {
+        delay(8);
         int8_t sw = static_cast<int8_t>(constrain(wheel, -127, 127));
-        sendMouseReport(buttons, sx, sy, sw);
-        dx -= sx;
-        dy -= sy;
+        sendAbsMouseReport(buttons, tx, ty, sw);
         wheel -= sw;
-        if (dx != 0 || dy != 0 || wheel != 0) delay(8);
+    }
+}
+
+static void glideAbsPointer(uint8_t buttons, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t durationMs) {
+    int steps = constrain(durationMs / 10, 8, 120);
+    int stepDelay = max<int>(durationMs / steps, 6);
+    for (int s = 1; s <= steps; ++s) {
+        int32_t cx = x1 + ((x2 - x1) * s) / steps;
+        int32_t cy = y1 + ((y2 - y1) * s) / steps;
+        sendAbsMouseReport(buttons, cx, cy, 0);
+        delay(stepDelay);
     }
 }
 
@@ -548,6 +582,9 @@ static void populateBleStatus(JsonDocument& resp) {
     resp["ble_encrypted"] = bleEncrypted;
     resp["ble_bonds"] = bleInit ? NimBLEDevice::getNumBonds() : 0;
     resp["ble_peer"] = blePeerAddr;
+    resp["hid_pointer_mode"] = "absolute";
+    resp["abs_x"] = roundf((static_cast<float>(currentAbsX) / ABS_MAX) * 10000.0f) / 10000.0f;
+    resp["abs_y"] = roundf((static_cast<float>(currentAbsY) / ABS_MAX) * 10000.0f) / 10000.0f;
 }
 
 static void populateSlots(JsonDocument& resp) {
@@ -595,10 +632,107 @@ static void scheduleRestart() {
 
 static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
     const char* cmd = req["cmd"] | "";
+    if (strcmp(cmd, "mouse_goto") == 0 || strcmp(cmd, "tap") == 0 || strcmp(cmd, "long_press") == 0) {
+        if (!req["x"].is<double>() || !req["y"].is<double>()) {
+            resp["ok"] = false;
+            resp["error"] = "missing_xy";
+            return false;
+        }
+    } else if (strcmp(cmd, "swipe") == 0) {
+        if (!req["x1"].is<double>() || !req["y1"].is<double>() ||
+            !req["x2"].is<double>() || !req["y2"].is<double>()) {
+            resp["ok"] = false;
+            resp["error"] = "missing_xy";
+            return false;
+        }
+    }
     if (!bleConnected || !inputMouse || !inputKbd) {
         resp["ok"] = false;
         resp["error"] = "ble_not_connected";
         return false;
+    }
+    if (strcmp(cmd, "mouse_goto") == 0) {
+        double x = req["x"].as<double>();
+        double y = req["y"].as<double>();
+        int32_t tx = normToAbs(x);
+        int32_t ty = normToAbs(y);
+        sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
+        resp["ok"] = true;
+        resp["x"] = x;
+        resp["y"] = y;
+        resp["raw_x"] = tx;
+        resp["raw_y"] = ty;
+        return true;
+    }
+    if (strcmp(cmd, "tap") == 0) {
+        double x = req["x"].as<double>();
+        double y = req["y"].as<double>();
+        int32_t tx = normToAbs(x);
+        int32_t ty = normToAbs(y);
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        int count = constrain(static_cast<int>(req["count"] | 1), 1, 5);
+        // iOS AssistiveTouch ignores X/Y in reports that change button state:
+        // move pointer first, wait, then press/release at identical X/Y.
+        sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
+        delay(30);
+        for (int i = 0; i < count; ++i) {
+            sendAbsMouseReport(currentMouseButtons | btn, tx, ty, 0);
+            delay(35);
+            sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
+            if (i + 1 < count) delay(75);
+        }
+        resp["ok"] = true;
+        resp["x"] = x;
+        resp["y"] = y;
+        resp["raw_x"] = tx;
+        resp["raw_y"] = ty;
+        resp["count"] = count;
+        return true;
+    }
+    if (strcmp(cmd, "long_press") == 0) {
+        double x = req["x"].as<double>();
+        double y = req["y"].as<double>();
+        int32_t tx = normToAbs(x);
+        int32_t ty = normToAbs(y);
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        int32_t holdMs = constrain(static_cast<int32_t>(req["ms"] | 700), 100, 5000);
+        sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
+        delay(30);
+        sendAbsMouseReport(currentMouseButtons | btn, tx, ty, 0);
+        delay(holdMs);
+        sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
+        resp["ok"] = true;
+        resp["x"] = x;
+        resp["y"] = y;
+        resp["ms"] = holdMs;
+        return true;
+    }
+    if (strcmp(cmd, "swipe") == 0) {
+        double x1 = req["x1"].as<double>();
+        double y1 = req["y1"].as<double>();
+        double x2 = req["x2"].as<double>();
+        double y2 = req["y2"].as<double>();
+        int32_t ax1 = normToAbs(x1);
+        int32_t ay1 = normToAbs(y1);
+        int32_t ax2 = normToAbs(x2);
+        int32_t ay2 = normToAbs(y2);
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        int32_t durationMs = constrain(static_cast<int32_t>(req["duration_ms"] | 350), 80, 3000);
+        uint8_t held = currentMouseButtons | btn;
+        sendAbsMouseReport(currentMouseButtons, ax1, ay1, 0);
+        delay(30);
+        sendAbsMouseReport(held, ax1, ay1, 0);
+        delay(35);
+        glideAbsPointer(held, ax1, ay1, ax2, ay2, durationMs);
+        delay(25);
+        sendAbsMouseReport(currentMouseButtons, ax2, ay2, 0);
+        resp["ok"] = true;
+        resp["x1"] = x1;
+        resp["y1"] = y1;
+        resp["x2"] = x2;
+        resp["y2"] = y2;
+        resp["duration_ms"] = durationMs;
+        return true;
     }
     if (strcmp(cmd, "mouse_move") == 0) {
         int32_t dx = req["dx"] | 0;
@@ -615,10 +749,10 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         uint8_t btn = parseMouseButton(req["button"] | "left");
         int count = constrain(static_cast<int>(req["count"] | 1), 1, 5);
         for (int i = 0; i < count; ++i) {
-            sendMouseReport(currentMouseButtons | btn, 0, 0, 0);
+            sendAbsMouseReport(currentMouseButtons | btn, currentAbsX, currentAbsY, 0);
             delay(35);
-            sendMouseReport(currentMouseButtons, 0, 0, 0);
-            if (i + 1 < count) delay(70);
+            sendAbsMouseReport(currentMouseButtons, currentAbsX, currentAbsY, 0);
+            if (i + 1 < count) delay(75);
         }
         resp["ok"] = true;
         resp["count"] = count;
@@ -627,7 +761,7 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
     if (strcmp(cmd, "mouse_down") == 0) {
         uint8_t btn = parseMouseButton(req["button"] | "left");
         currentMouseButtons |= btn;
-        sendMouseReport(currentMouseButtons, 0, 0, 0);
+        sendAbsMouseReport(currentMouseButtons, currentAbsX, currentAbsY, 0);
         resp["ok"] = true;
         resp["buttons"] = currentMouseButtons;
         return true;
@@ -635,7 +769,7 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
     if (strcmp(cmd, "mouse_up") == 0) {
         uint8_t btn = parseMouseButton(req["button"] | "left");
         currentMouseButtons &= ~btn;
-        sendMouseReport(currentMouseButtons, 0, 0, 0);
+        sendAbsMouseReport(currentMouseButtons, currentAbsX, currentAbsY, 0);
         resp["ok"] = true;
         resp["buttons"] = currentMouseButtons;
         return true;
@@ -644,21 +778,20 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         uint8_t btn = parseMouseButton(req["button"] | "left");
         int32_t dx = req["dx"] | 0;
         int32_t dy = req["dy"] | 0;
-        int steps = constrain(static_cast<int>(req["steps"] | 10), 1, 100);
+        int steps = constrain(static_cast<int>(req["steps"] | 12), 1, 100);
+        int32_t durationMs = constrain(steps * 20, 80, 2000);
+        int32_t sx = currentAbsX;
+        int32_t sy = currentAbsY;
+        int32_t tx = constrain(sx + dx * REL_TO_ABS_SCALE, 0, ABS_MAX);
+        int32_t ty = constrain(sy + dy * REL_TO_ABS_SCALE, 0, ABS_MAX);
         uint8_t held = currentMouseButtons | btn;
-        sendMouseReport(held, 0, 0, 0);
-        delay(40);
-        int32_t sentX = 0, sentY = 0;
-        for (int s = 1; s <= steps; ++s) {
-            int32_t tx = (dx * s) / steps;
-            int32_t ty = (dy * s) / steps;
-            moveMouseChunked(held, tx - sentX, ty - sentY, 0);
-            sentX = tx;
-            sentY = ty;
-            delay(15);
-        }
+        sendAbsMouseReport(currentMouseButtons, sx, sy, 0);
         delay(30);
-        sendMouseReport(currentMouseButtons, 0, 0, 0);
+        sendAbsMouseReport(held, sx, sy, 0);
+        delay(35);
+        glideAbsPointer(held, sx, sy, tx, ty, durationMs);
+        delay(25);
+        sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
         resp["ok"] = true;
         resp["dx"] = dx;
         resp["dy"] = dy;
@@ -924,6 +1057,8 @@ static String processCommandDoc(const JsonDocument& req) {
             if (!allOk) resp["error"] = lastErr;
         }
     } else if (
+        strcmp(cmd, "mouse_goto") == 0 || strcmp(cmd, "tap") == 0 ||
+        strcmp(cmd, "long_press") == 0 || strcmp(cmd, "swipe") == 0 ||
         strcmp(cmd, "mouse_move") == 0 || strcmp(cmd, "mouse_click") == 0 ||
         strcmp(cmd, "mouse_down") == 0 || strcmp(cmd, "mouse_up") == 0 ||
         strcmp(cmd, "mouse_drag") == 0 || strcmp(cmd, "key_tap") == 0 ||
@@ -1016,6 +1151,10 @@ static void initHttpServer() {
     httpServer.on("/api/ble/rename", HTTP_POST, []() { handleHttpCmdWithFixedOp("rename_slot"); });
     httpServer.on("/api/ble/clear_bonds", HTTP_POST, []() { handleHttpCmdWithFixedOp("ble_clear_bonds"); });
     httpServer.on("/api/hid/mouse/move", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_move"); });
+    httpServer.on("/api/hid/mouse/goto", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_goto"); });
+    httpServer.on("/api/hid/tap", HTTP_POST, []() { handleHttpCmdWithFixedOp("tap"); });
+    httpServer.on("/api/hid/long_press", HTTP_POST, []() { handleHttpCmdWithFixedOp("long_press"); });
+    httpServer.on("/api/hid/swipe", HTTP_POST, []() { handleHttpCmdWithFixedOp("swipe"); });
     httpServer.on("/api/hid/mouse/click", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_click"); });
     httpServer.on("/api/hid/mouse/drag", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_drag"); });
     httpServer.on("/api/hid/key/text", HTTP_POST, []() { handleHttpCmdWithFixedOp("key_text"); });

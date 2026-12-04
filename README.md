@@ -7,7 +7,7 @@ AI 驱动手机自动化控制硬件平台：基于 **Seeed Studio XIAO ESP32S3 
 ## 核心特性
 
 - **ESP32-S3 Plus 固件（`firmware/`）**
-  - **BLE 复合 HID（NimBLE 2.6.0）**：同时模拟标准键盘 + 相对鼠标（含滚轮/拖拽/组合键），支持 `Slot 1 / 2 / 3` 独立随机静态 MAC 地址与名称（`XIAO-HID-S1` ~ `S3`），一键切换控制目标手机/电脑，避免多设备抢连。
+  - **BLE 复合 HID（NimBLE 2.6.0）**：同时模拟标准键盘 + **绝对坐标鼠标（`0..32767` / 归一化 `0.0..1.0`）**，兼容 iOS 辅助触控（`AssistiveTouch`）与 Android 指针操作，内置平滑滑动防误触惯性、相对移动兼容与 `Slot 1 / 2 / 3` 独立随机静态 MAC 地址（`XIAO-HID-S1` ~ `S3`）。
   - **BLE 广播看门狗**：断开连接或空闲未连接时自动确保广播在线。
   - **Wi-Fi 配网 + AP 兜底**：支持 STA 连接路由器（带断开退避与原因码诊断，及 `http://xiao-hid.local` mDNS）；未配网或户外无路由器时自动拉起热点 `XIAO-S3-Setup`（默认密码 `12345678`，固定网关 `192.168.144.1`）。
   - **板载 Web 控制台 & REST API**：内置自适应单页控制台（`/`）以及 `/api/status`、`/api/wifi/*`、`/api/ble/*`、`/api/hid/*`、`/api/cmd` 接口。
@@ -69,6 +69,10 @@ python host/test_ble_web.py
 - `POST /api/wifi/connect`：`{"ssid":"...","password":"..."}`
 - `POST /api/ble/slot`：`{"slot":1}`（切换并重启至指定槽位）
 - `POST /api/hid/mouse/move`：`{"dx":80,"dy":40,"wheel":0}`
+- `POST /api/hid/mouse/goto`：`{"x":0.5,"y":0.5}`（归一化绝对定位）
+- `POST /api/hid/tap`：`{"x":0.5,"y":0.5,"button":"left","count":1}`（兼容 iOS AssistiveTouch 分包移动与按压）
+- `POST /api/hid/long_press`：`{"x":0.5,"y":0.5,"ms":700}`
+- `POST /api/hid/swipe`：`{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350}`
 - `POST /api/hid/mouse/click`：`{"button":"left","count":1}`
 - `POST /api/hid/mouse/drag`：`{"dx":0,"dy":-200,"steps":12}`
 - `POST /api/hid/key/text`：`{"text":"Hello"}`
@@ -79,9 +83,15 @@ python host/test_ble_web.py
 
 ## 研发路线（Roadmap）
 
-1. **Track 1 — “手”执行增强**：吸收绝对坐标 HID / iOS 指针校准（`tap(x%, y%)`、`swipe(x1%,y1%, x2%,y2%)`）提升精准点击能力。
-2. **Track 2 — “眼”屏幕感知**：集成 PC 端 `UxPlay`（iPhone AirPlay 抓帧）与 `scrcpy/adb`（Android 抓帧）。
-3. **MCP Server 统一接入**：封装标准 MCP 工具提供给 Claude / Codex / Gemini，实现自然语言驱动真机闭环。
+1. [x] **Track 1 — “手”执行增强**：已合入绝对坐标 BLE HID 指针（`0..32767` / 归一化 `0.0..1.0`）与 `mouse_goto` / `tap` / `long_press` / `swipe`。
+2. [ ] **Track 2 — “眼”屏幕感知**：集成 PC 端 `UxPlay`（iPhone AirPlay 抓帧）与 `scrcpy/adb`（Android 抓帧）。
+3. [ ] **MCP Server 统一接入**：封装标准 MCP 工具提供给 Claude / Codex / Gemini，实现自然语言驱动真机闭环。
+
+---
+
+## 致谢（Attribution）
+
+- BLE 绝对坐标指针 HID 报文设计与 iOS `AssistiveTouch` 分离移动/按压及平滑滑动时序参考自 [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan（MIT License）。
 
 ---
 
