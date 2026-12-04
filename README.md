@@ -71,7 +71,8 @@ AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 
 
 ---
 
-## 五、致谢与规范
+## 五、开源协议、致谢与规范
 
-- BLE 绝对坐标指针 HID 报文设计与 iOS `AssistiveTouch` 分离移动/按压及平滑滑动时序参考自 [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan（MIT License）。
-- 仓库工作流严格禁止直推 `main`，所有改动需经由独立功能分支与 Pull Request 合并。
+- **开源协议**：本项目采用 **[GNU General Public License v3.0 (GPLv3)](LICENSE)** 协议开源。
+- **致谢**：BLE 绝对坐标指针 HID 报文设计与 iOS `AssistiveTouch` 分离移动/按压及平滑滑动时序参考自 [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan（MIT License）。
+- **协作规范**：仓库工作流严格禁止直推 `main`，所有改动需经由独立功能分支与 Pull Request 合并。
