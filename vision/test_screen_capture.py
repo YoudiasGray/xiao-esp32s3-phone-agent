@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -25,6 +26,7 @@ except ImportError:
     HAS_PYSIDE6 = False
 
 from vision.screen_capture import (
+    capture_live_frame,
     capture_window,
     crop_black_borders,
     find_adb,
@@ -96,6 +98,45 @@ class ScreenCaptureTests(unittest.TestCase):
             self.assertTrue(temp_png.exists())
             self.assertLessEqual(abs(result.width - 240), 6)
             self.assertLessEqual(abs(result.height - 300), 6)
+
+    def test_live_frame_skips_truncated_and_picks_complete_jpeg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            live_dir = Path(tmpdir)
+            valid_jpg = live_dir / "frame_00001.jpg"
+            truncated_jpg = live_dir / "frame_00002.jpg"
+            out_png = live_dir / "out.png"
+
+            img = Image.new("RGB", (400, 600), (0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([50, 20, 349, 579], fill=(30, 140, 240))
+            img.save(valid_jpg, format="JPEG", quality=95)
+
+            raw_bytes = valid_jpg.read_bytes()
+            truncated_jpg.write_bytes(raw_bytes[:-10])
+            now = time.time()
+            os.utime(valid_jpg, (now - 1, now - 1))
+            os.utime(truncated_jpg, (now, now))
+
+            res = capture_live_frame(
+                live_dir=live_dir, max_age_sec=30.0, auto_crop=True, out_path=str(out_png)
+            )
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertEqual(res.source, "live_frame")
+            self.assertTrue(out_png.exists())
+            self.assertLessEqual(abs(res.width - 300), 4)
+            self.assertLessEqual(abs(res.height - 560), 4)
+
+    def test_live_frame_rejects_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            live_dir = Path(tmpdir)
+            stale_jpg = live_dir / "frame_00001.jpg"
+            Image.new("RGB", (200, 300), (60, 180, 90)).save(stale_jpg, format="JPEG")
+            old = time.time() - 120
+            os.utime(stale_jpg, (old, old))
+
+            res = capture_live_frame(live_dir=live_dir, max_age_sec=30.0)
+            self.assertFalse(res.ok)
+            self.assertIn("stale", res.error.lower())
 
 
 if __name__ == "__main__":

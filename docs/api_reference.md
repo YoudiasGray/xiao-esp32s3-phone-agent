@@ -51,7 +51,7 @@
 - **设备与视觉（3 个）**：
   - `device_status()`
   - `switch_ble_slot(slot)`（支持 `1..15`）
-  - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 返回 `[json_meta, Image]`
+  - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 支持 `auto|live|android|window`，返回 `[json_meta, Image]`
 - **物理蓝牙 HID 控制（7 个）**：
   - `phone_tap(x, y, button="left", count=1)`
   - `phone_long_press(x, y, ms=700, button="left")`
