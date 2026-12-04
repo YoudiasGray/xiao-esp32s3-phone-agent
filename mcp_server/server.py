@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 try:
@@ -19,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mcp_server import android_tools  # noqa: E402
+from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
 from vision.screen_capture import (  # noqa: E402
@@ -42,13 +44,37 @@ SERVER_INSTRUCTIONS = """
 3. 【边用边沉淀，越用越聪明】：
    - 当用户告诉你正确操作方法，或你通过探索成功完成一个新流程后，立即调用 `playbook_learn(...)` 将触发词、步骤与注意事项保存到本地知识库（`playbooks/local/`）。
    - 每次按 Playbook 执行完任务后，调用 `playbook_record_outcome(playbook_id, success, note, new_pitfall)` 记录成功/失败与新踩坑经验。
-4. 【高危操作确认】：凡涉及支付、转账、删除/卸载、修改密码或发送重要外部消息，执行最后提交动作前必须先向用户确认。
-5. 【坐标系约定】：屏幕与点击滑动统一采用归一化坐标 `0.0..1.0`（左上角 `(0.0, 0.0)`，右下角 `(1.0, 1.0)`）。
+4. 【全链路可追溯审计】：
+   - 接到一个完整用户需求时，先调用 `session_start(request, platform, analysis, plan, playbook_id)` 记录你的需求解析与计划；
+   - 过程中所有 `capture_screen` / `phone_*` / `android_*` / `playbook_*` 调用都会自动写入结构化审计日志与截图快照；
+   - 任务结束时调用 `session_finish(status, actual_outcome, lessons)` 生成可追溯的 Markdown 报告与监控台记录。
+5. 【高危操作确认】：凡涉及支付、转账、删除/卸载、修改密码或发送重要外部消息，执行最后提交动作前必须先向用户确认。
+6. 【坐标系约定】：屏幕与点击滑动统一采用归一化坐标 `0.0..1.0`（左上角 `(0.0, 0.0)`，右下角 `(1.0, 1.0)`）。
 """.strip()
 
 mcp = FastMCP("xiao-phone-agent", instructions=SERVER_INSTRUCTIONS)
 transport = XiaoTransport()
 store = PlaybookStore()
+audit = AuditLogger()
+
+
+def _record(
+    action: str,
+    args: dict[str, Any],
+    result: Any,
+    started_at: float,
+    frame_path: str | None = None,
+    note: str = "",
+) -> None:
+    elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+    audit.log_action(
+        action=action,
+        args=args,
+        result=result,
+        elapsed_ms=elapsed_ms,
+        frame_path=frame_path,
+        note=note,
+    )
 
 
 @mcp.prompt()
@@ -59,11 +85,12 @@ def phone_agent_workflow(goal: str, platform: str = "auto") -> str:
         f"目标平台：{platform}\n\n"
         "请按以下步骤处理：\n"
         "1. 调用 `playbook_search`（传入需求描述和平台）及 `device_status` 检查当前记忆与硬件状态。\n"
-        "2. 如果命中 Playbook，或可通过 `capture_screen` 明确判断具体操作步骤，请立即执行并在关键步骤后截屏验证；"
-        "完成后调用 `playbook_record_outcome` 更新成功次数或补充踩坑经验。\n"
-        "3. 如果无法确定完整、安全的执行路径，不要盲目试错：清晰反馈已知状态与缺少的步骤，请用户告知操作方式；"
-        "用户告知或本次验证成功后，调用 `playbook_learn` 将经验沉淀到本地 Playbook 库中。\n"
-        "4. 涉及支付、删除、改密或对外发送重要信息前，务必先向用户确认。"
+        "2. 调用 `session_start` 记录用户请求、你的分析结论与执行计划（后续每一步操作和截图会自动审计）。\n"
+        "3. 如果命中 Playbook，或可通过 `capture_screen` 明确判断具体操作步骤，请立即执行并在关键步骤后截屏验证；"
+        "完成后调用 `playbook_record_outcome` 更新成功次数或补充踩坑经验，并调用 `session_finish` 汇总实际结果。\n"
+        "4. 如果无法确定完整、安全的执行路径，不要盲目试错：清晰反馈已知状态与缺少的步骤，请用户告知操作方式；"
+        "用户告知或本次验证成功后，调用 `playbook_learn` 将经验沉淀到本地 Playbook 库中，并用 `session_finish` 收尾。\n"
+        "5. 涉及支付、删除、改密或对外发送重要信息前，务必先向用户确认。"
     )
 
 
@@ -84,9 +111,13 @@ async def device_status() -> dict[str, Any]:
 @mcp.tool()
 async def switch_ble_slot(slot: int) -> dict[str, Any]:
     """切换 XIAO 蓝牙 HID 槽位（1..15）；若槽位发生变化，开发板将重启约 3 秒。"""
+    t0 = time.perf_counter()
     if slot < 1 or slot > 15:
-        return {"ok": False, "error": "slot must be between 1 and 15"}
-    return await transport.arequest("set_slot", slot=slot)
+        res = {"ok": False, "error": "slot must be between 1 and 15"}
+    else:
+        res = await transport.arequest("set_slot", slot=slot)
+    await asyncio.to_thread(_record, "switch_ble_slot", {"slot": slot}, res, t0)
+    return res
 
 
 @mcp.tool()
@@ -97,6 +128,13 @@ async def capture_screen(
     max_dim: int = 1280,
 ) -> Any:
     """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|live|android|window），返回元信息与图像。"""
+    t0 = time.perf_counter()
+    req_args = {
+        "source": source,
+        "target": target,
+        "auto_crop": auto_crop,
+        "max_dim": max_dim,
+    }
     src = (source or "auto").strip().lower()
     tgt = (target or "").strip()
 
@@ -187,24 +225,28 @@ async def capture_screen(
                     max_dim=max_dim,
                 )
             else:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "no_capture_target_found",
-                        "capture_targets": targets,
-                        "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
-                    },
-                    ensure_ascii=False,
-                )
+                err_obj = {
+                    "ok": False,
+                    "error": "no_capture_target_found",
+                    "capture_targets": targets,
+                    "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
+                }
+                await asyncio.to_thread(_record, "capture_screen", req_args, err_obj, t0)
+                return json.dumps(err_obj, ensure_ascii=False)
     else:
-        return json.dumps(
-            {"ok": False, "error": f"invalid_source: {source} (expected auto|live|android|window)"},
-            ensure_ascii=False,
-        )
+        err_obj = {
+            "ok": False,
+            "error": f"invalid_source: {source} (expected auto|live|android|window)",
+        }
+        await asyncio.to_thread(_record, "capture_screen", req_args, err_obj, t0)
+        return json.dumps(err_obj, ensure_ascii=False)
 
-    payload = json.dumps(result.to_dict(), ensure_ascii=False)
-    if result.ok and result.path and Path(result.path).is_file():
-        return [payload, Image(path=result.path)]
+    res_dict = result.to_dict()
+    frame_to_save = result.path if (result.ok and result.path and Path(result.path).is_file()) else None
+    await asyncio.to_thread(_record, "capture_screen", req_args, res_dict, t0, frame_to_save)
+    payload = json.dumps(res_dict, ensure_ascii=False)
+    if frame_to_save:
+        return [payload, Image(path=frame_to_save)]
     return payload
 
 
@@ -213,7 +255,16 @@ async def phone_tap(
     x: float, y: float, button: str = "left", count: int = 1
 ) -> dict[str, Any]:
     """在手机屏幕归一化坐标 (x, y) ∈ [0.0, 1.0] 执行物理蓝牙点击（兼容 iOS 辅助触控）。"""
-    return await transport.arequest("tap", x=x, y=y, button=button, count=count)
+    t0 = time.perf_counter()
+    res = await transport.arequest("tap", x=x, y=y, button=button, count=count)
+    await asyncio.to_thread(
+        _record,
+        "phone_tap",
+        {"x": x, "y": y, "button": button, "count": count},
+        res,
+        t0,
+    )
+    return res
 
 
 @mcp.tool()
@@ -221,7 +272,16 @@ async def phone_long_press(
     x: float, y: float, ms: int = 700, button: str = "left"
 ) -> dict[str, Any]:
     """在归一化坐标 (x, y) 执行长按（默认 700ms）。"""
-    return await transport.arequest("long_press", x=x, y=y, ms=ms, button=button)
+    t0 = time.perf_counter()
+    res = await transport.arequest("long_press", x=x, y=y, ms=ms, button=button)
+    await asyncio.to_thread(
+        _record,
+        "phone_long_press",
+        {"x": x, "y": y, "ms": ms, "button": button},
+        res,
+        t0,
+    )
+    return res
 
 
 @mcp.tool()
@@ -234,21 +294,36 @@ async def phone_swipe(
     button: str = "left",
 ) -> dict[str, Any]:
     """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)。"""
-    return await transport.arequest(
+    t0 = time.perf_counter()
+    res = await transport.arequest(
         "swipe", x1=x1, y1=y1, x2=x2, y2=y2, duration_ms=duration_ms, button=button
     )
+    await asyncio.to_thread(
+        _record,
+        "phone_swipe",
+        {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms, "button": button},
+        res,
+        t0,
+    )
+    return res
 
 
 @mcp.tool()
 async def phone_goto(x: float, y: float) -> dict[str, Any]:
     """将绝对坐标鼠标指针移动到 (x, y) ∈ [0.0, 1.0]（不点击）。"""
-    return await transport.arequest("mouse_goto", x=x, y=y)
+    t0 = time.perf_counter()
+    res = await transport.arequest("mouse_goto", x=x, y=y)
+    await asyncio.to_thread(_record, "phone_goto", {"x": x, "y": y}, res, t0)
+    return res
 
 
 @mcp.tool()
 async def phone_type_text(text: str) -> dict[str, Any]:
     """通过蓝牙 HID 键盘输入英文、数字与常用 ASCII 符号文本。"""
-    return await transport.arequest("key_text", text=text, timeout=25.0)
+    t0 = time.perf_counter()
+    res = await transport.arequest("key_text", text=text, timeout=25.0)
+    await asyncio.to_thread(_record, "phone_type_text", {"text": text}, res, t0)
+    return res
 
 
 @mcp.tool()
@@ -256,13 +331,21 @@ async def phone_key_tap(
     key: str, mods: list[str] | None = None
 ) -> dict[str, Any]:
     """发送单键或组合快捷键，例如 key='SPACE', mods=['CMD'] 或 key='ENTER'。"""
-    return await transport.arequest("key_tap", key=key, mods=mods or [])
+    t0 = time.perf_counter()
+    res = await transport.arequest("key_tap", key=key, mods=mods or [])
+    await asyncio.to_thread(
+        _record, "phone_key_tap", {"key": key, "mods": mods or []}, res, t0
+    )
+    return res
 
 
 @mcp.tool()
 async def phone_batch(steps: list[dict[str, Any]]) -> dict[str, Any]:
     """按顺序批量执行多个 HID 动作与 wait 步骤，减少往返延迟。"""
-    return await transport.arequest("hid_batch", steps=steps, timeout=30.0)
+    t0 = time.perf_counter()
+    res = await transport.arequest("hid_batch", steps=steps, timeout=30.0)
+    await asyncio.to_thread(_record, "phone_batch", {"steps": steps}, res, t0)
+    return res
 
 
 @mcp.tool()
@@ -270,26 +353,45 @@ async def android_list_apps(
     third_party_only: bool = True, keyword: str = "", serial: str = ""
 ) -> dict[str, Any]:
     """通过 ADB 获取 Android 手机已安装应用包名清单（支持第三方过滤与关键字匹配）。"""
-    return await asyncio.to_thread(
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(
         android_tools.list_installed_apps,
         serial=serial,
         third_party_only=third_party_only,
         keyword=keyword,
     )
+    await asyncio.to_thread(
+        _record,
+        "android_list_apps",
+        {"third_party_only": third_party_only, "keyword": keyword, "serial": serial},
+        res,
+        t0,
+    )
+    return res
 
 
 @mcp.tool()
 async def android_launch_app(package: str, serial: str = "") -> dict[str, Any]:
     """通过 ADB 直接启动指定包名的 Android 应用。"""
-    return await asyncio.to_thread(
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(
         android_tools.launch_app, package=package, serial=serial
     )
+    await asyncio.to_thread(
+        _record, "android_launch_app", {"package": package, "serial": serial}, res, t0
+    )
+    return res
 
 
 @mcp.tool()
 async def android_foreground_app(serial: str = "") -> dict[str, Any]:
     """通过 ADB 获取当前 Android 前台包名与 Activity。"""
-    return await asyncio.to_thread(android_tools.get_foreground_app, serial=serial)
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(android_tools.get_foreground_app, serial=serial)
+    await asyncio.to_thread(
+        _record, "android_foreground_app", {"serial": serial}, res, t0
+    )
+    return res
 
 
 @mcp.tool()
@@ -297,9 +399,18 @@ async def playbook_search(
     query: str, platform: str = "any", limit: int = 5
 ) -> dict[str, Any]:
     """检索与自然语言需求匹配的内置及本地沉淀 Playbook；未命中时返回反馈询问指引。"""
-    return await asyncio.to_thread(
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(
         store.search_playbooks, query=query, platform=platform, limit=limit
     )
+    await asyncio.to_thread(
+        _record,
+        "playbook_search",
+        {"query": query, "platform": platform, "limit": limit},
+        res,
+        t0,
+    )
+    return res
 
 
 @mcp.tool()
@@ -336,7 +447,8 @@ async def playbook_learn(
     source: str = "user_taught",
 ) -> dict[str, Any]:
     """将用户教导或验证成功的新操作流程沉淀为本地 YAML Playbook（存入 playbooks/local/）。"""
-    return await asyncio.to_thread(
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(
         store.learn_playbook,
         title=title,
         platform=platform,
@@ -349,6 +461,14 @@ async def playbook_learn(
         pitfalls=pitfalls,
         source=source,
     )
+    await asyncio.to_thread(
+        _record,
+        "playbook_learn",
+        {"title": title, "platform": platform, "playbook_id": playbook_id},
+        res,
+        t0,
+    )
+    return res
 
 
 @mcp.tool()
@@ -359,19 +479,78 @@ async def playbook_record_outcome(
     new_pitfall: str = "",
 ) -> dict[str, Any]:
     """记录某条 Playbook 本次执行是否成功，自动调整置信度并补充踩坑说明。"""
-    return await asyncio.to_thread(
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(
         store.record_outcome,
         playbook_id=playbook_id,
         success=success,
         note=note,
         new_pitfall=new_pitfall,
     )
+    await asyncio.to_thread(
+        _record,
+        "playbook_record_outcome",
+        {"playbook_id": playbook_id, "success": success, "new_pitfall": new_pitfall},
+        res,
+        t0,
+        None,
+        note,
+    )
+    return res
 
 
 @mcp.tool()
 async def playbook_delete(playbook_id: str) -> dict[str, Any]:
     """删除一条用户本地沉淀的 Playbook（禁止删除 builtin 内置基线方案）。"""
     return await asyncio.to_thread(store.delete_playbook, playbook_id)
+
+
+@mcp.tool()
+async def session_start(
+    request: str,
+    platform: str = "ios",
+    analysis: str = "",
+    plan: str = "",
+    playbook_id: str = "",
+) -> dict[str, Any]:
+    """开启一次结构化执行审计会话，记录用户需求、AI 分析判断与拟定执行计划。"""
+    return await asyncio.to_thread(
+        audit.start_session,
+        request=request,
+        platform=platform,
+        analysis=analysis,
+        plan=plan,
+        playbook_id=playbook_id,
+    )
+
+
+@mcp.tool()
+async def session_finish(
+    status: str = "completed",
+    actual_outcome: str = "",
+    lessons: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """结束当前（或指定）审计会话并生成 Markdown 复盘报告。"""
+    return await asyncio.to_thread(
+        audit.finish_session,
+        status=status,
+        actual_outcome=actual_outcome,
+        lessons=lessons,
+        session_id=session_id,
+    )
+
+
+@mcp.tool()
+async def session_history(limit: int = 10, session_id: str = "") -> dict[str, Any]:
+    """查询历史审计会话摘要列表，或传入 session_id 查看单次完整分析与每一步执行明细。"""
+    if session_id:
+        detail = await asyncio.to_thread(audit.get_session, session_id)
+        if not detail:
+            return {"ok": False, "error": f"session_not_found: {session_id}"}
+        return {"ok": True, "session": detail}
+    items = await asyncio.to_thread(audit.list_sessions, limit=limit)
+    return {"ok": True, "count": len(items), "sessions": items}
 
 
 def main() -> None:

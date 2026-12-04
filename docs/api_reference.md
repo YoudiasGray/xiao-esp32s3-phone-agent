@@ -71,6 +71,13 @@
   - `playbook_learn(title, platform, steps, triggers, summary="", playbook_id="", execution_mode="hid_ui_steps", preconditions=None, pitfalls=None, source="user_taught")`
   - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`
   - `playbook_delete(playbook_id)`
+- **执行审计与全链路日志（3 个，共 22 个工具）**：
+  - `session_start(request, platform="ios", analysis="", plan="", playbook_id="")`
+  - `session_finish(status="completed", actual_outcome="", lessons="", session_id="")`
+  - `session_history(limit=10, session_id="")`
+- **本地前后台可视化监控台（`http://127.0.0.1:8765/`）**：
+  - `GET /`：手机实时画面 + 点击/滑动红框标注 + 会话分析/执行步骤/截图预览页
+  - `GET /api/live.jpg`、`GET /api/latest`、`GET /api/sessions`、`GET /api/sessions/<id>`、`GET /api/sessions/<id>/frames/<file>`
 
 ---
 

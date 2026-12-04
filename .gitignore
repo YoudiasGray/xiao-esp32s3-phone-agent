@@ -25,6 +25,8 @@ diagnostics/raw/
 reports/
 releases/*.apk
 vision/.live/
+logs/sessions/
+logs/latest_action.json
 
 # Local user-taught playbooks (kept private on host)
 playbooks/local/*.yaml

@@ -12,6 +12,7 @@ import sys
 import time
 
 from vision.screen_capture import default_live_dir, find_uxplay
+from vision.monitor_server import start_monitor_thread
 
 
 def find_gst_launch() -> str | None:
@@ -100,6 +101,7 @@ def run_headless_airplay(
     live_dir: Path | None = None,
     max_files: int = 4,
     decoder: str = "avdec_h264",
+    monitor_port: int = 8765,
 ) -> int:
     """Run GStreamer + UxPlay headlessly until interrupted."""
     uxplay_path = find_uxplay()
@@ -138,6 +140,7 @@ def run_headless_airplay(
 
     gst_proc: subprocess.Popen[bytes] | None = None
     ux_proc: subprocess.Popen[bytes] | None = None
+    monitor_srv = None
     stopping = False
 
     def _shutdown(*_args: object) -> None:
@@ -160,6 +163,17 @@ def run_headless_airplay(
     )
 
     try:
+        if monitor_port > 0:
+            monitor_srv = start_monitor_thread(
+                host="127.0.0.1", port=monitor_port, live_dir=target_dir
+            )
+            bound_port = monitor_srv.server_address[1]
+            print(
+                f"[headless-airplay] On-demand monitor dashboard: http://127.0.0.1:{bound_port}/ "
+                "(close tab anytime for zero desktop footprint)",
+                flush=True,
+            )
+
         gst_proc = subprocess.Popen(gst_cmd, env=env, creationflags=creationflags)
         time.sleep(0.5)
         if gst_proc.poll() is not None:
@@ -193,6 +207,12 @@ def run_headless_airplay(
                 return gst_proc.returncode or 1
             time.sleep(0.5)
     finally:
+        if monitor_srv is not None:
+            try:
+                monitor_srv.shutdown()
+                monitor_srv.server_close()
+            except Exception:
+                pass
         for proc in (ux_proc, gst_proc):
             if proc is not None and proc.poll() is None:
                 try:
@@ -226,6 +246,12 @@ def main(argv: list[str] | None = None) -> int:
         default="avdec_h264",
         help="GStreamer H.264 decoder element (e.g. avdec_h264 or decodebin).",
     )
+    parser.add_argument(
+        "--monitor-port",
+        type=int,
+        default=8765,
+        help="Localhost Web monitor port (0 disables on-demand monitor).",
+    )
     args = parser.parse_args(argv)
     return run_headless_airplay(
         name=args.name,
@@ -235,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         live_dir=Path(args.live_dir) if args.live_dir else None,
         max_files=args.max_files,
         decoder=args.decoder,
+        monitor_port=args.monitor_port,
     )
 
 

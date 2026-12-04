@@ -9,7 +9,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
+from PIL import Image as PilImage
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -17,7 +20,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
+from vision.monitor_server import start_monitor_thread  # noqa: E402
 
 
 EXPECTED_TOOLS = {
@@ -40,6 +45,9 @@ EXPECTED_TOOLS = {
     "playbook_learn",
     "playbook_record_outcome",
     "playbook_delete",
+    "session_start",
+    "session_finish",
+    "session_history",
 }
 
 
@@ -107,9 +115,10 @@ class PlaybookAndMcpTests(unittest.TestCase):
 
     def test_mcp_stdio_end_to_end(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as tmpdir:
+            with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as logdir:
                 env = os.environ.copy()
                 env["XIAO_PLAYBOOKS_LOCAL_DIR"] = tmpdir
+                env["XIAO_AUDIT_LOG_DIR"] = logdir
                 params = StdioServerParameters(
                     command=sys.executable,
                     args=["-m", "mcp_server.server"],
@@ -183,7 +192,145 @@ class PlaybookAndMcpTests(unittest.TestCase):
                                 ds_data["hardware"].get("ble_max_slots"), 15
                             )
 
+                        # 5. Exercise session_start / session_finish / session_history audit trail
+                        st = await session.call_tool(
+                            "session_start",
+                            {
+                                "request": "测试自然语言请求",
+                                "platform": "ios",
+                                "analysis": "命中已沉淀方案",
+                                "plan": "1. 检查状态 2. 结束记录",
+                                "playbook_id": new_id,
+                            },
+                        )
+                        st_data = json.loads(st.content[0].text)
+                        self.assertTrue(st_data["ok"])
+                        sid = st_data["session_id"]
+
+                        fn = await session.call_tool(
+                            "session_finish",
+                            {
+                                "status": "completed",
+                                "actual_outcome": "MCP 端到端审计测试通过",
+                                "lessons": "一切正常",
+                            },
+                        )
+                        fn_data = json.loads(fn.content[0].text)
+                        self.assertTrue(fn_data["ok"])
+                        self.assertTrue(Path(fn_data["report_path"]).is_file())
+
+                        sh = await session.call_tool("session_history", {"session_id": sid})
+                        sh_data = json.loads(sh.content[0].text)
+                        self.assertTrue(sh_data["ok"])
+                        self.assertEqual(sh_data["session"]["session_id"], sid)
+
         asyncio.run(_run())
+
+    def test_audit_logger_lifecycle_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            logger = AuditLogger(log_dir=root / "logs")
+            sample_png = root / "sample.png"
+            PilImage.new("RGB", (120, 200), (20, 140, 220)).save(sample_png)
+
+            started = logger.start_session(
+                request="打开微信并查看消息",
+                platform="ios",
+                analysis="使用 Spotlight 搜索 WeChat",
+                plan="1. Cmd+Space 2. 输入 WeChat",
+                playbook_id="open-app-ios-spotlight",
+            )
+            self.assertTrue(started["ok"])
+            sid = started["session_id"]
+
+            logger.log_action(
+                action="capture_screen",
+                args={"source": "live"},
+                result={"ok": True, "source": "live_frame", "width": 120, "height": 200},
+                elapsed_ms=15,
+                frame_path=sample_png,
+            )
+            logger.log_action(
+                action="phone_tap",
+                args={"x": 0.5, "y": 0.3, "button": "left", "count": 1},
+                result={"ok": True},
+                elapsed_ms=42,
+            )
+
+            latest = logger.get_latest_action()
+            self.assertEqual(latest["action"], "phone_tap")
+            self.assertEqual(latest["overlay"]["type"], "tap")
+
+            finished = logger.finish_session(
+                status="completed",
+                actual_outcome="成功打开微信",
+                lessons="Spotlight 秒开稳定",
+            )
+            self.assertTrue(finished["ok"])
+            report_path = Path(finished["report_path"])
+            self.assertTrue(report_path.is_file())
+            self.assertIn("打开微信并查看消息", report_path.read_text(encoding="utf-8"))
+
+            sessions = logger.list_sessions()
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["session_id"], sid)
+            detail = logger.get_session(sid)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["step_count"], 2)
+            self.assertEqual(len(detail["frame_files"]), 1)
+
+    def test_monitor_server_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            live_dir = root / "live"
+            log_dir = root / "logs"
+            live_dir.mkdir(parents=True, exist_ok=True)
+            live_jpg = live_dir / "frame_00001.jpg"
+            PilImage.new("RGB", (200, 400), (10, 90, 180)).save(live_jpg, format="JPEG")
+
+            logger = AuditLogger(log_dir=log_dir)
+            started = logger.start_session(request="测试监控台", platform="ios")
+            sid = started["session_id"]
+            logger.log_action(
+                action="phone_tap",
+                args={"x": 0.5, "y": 0.5},
+                result={"ok": True},
+                elapsed_ms=12,
+                frame_path=live_jpg,
+            )
+
+            srv = start_monitor_thread(
+                host="127.0.0.1", port=0, live_dir=live_dir, log_dir=log_dir
+            )
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                with urlopen(f"{base}/", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("XIAO Phone Agent", r.read().decode("utf-8"))
+
+                with urlopen(f"{base}/api/live.jpg", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue(r.read().startswith(b"\xff\xd8"))
+
+                with urlopen(f"{base}/api/latest", timeout=5) as r:
+                    latest = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(latest["live_frame"]["available"])
+                    self.assertEqual(latest["latest_action"]["overlay"]["type"], "tap")
+
+                with urlopen(f"{base}/api/sessions", timeout=5) as r:
+                    slist = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(slist["sessions"]), 1)
+
+                with urlopen(f"{base}/api/sessions/{sid}", timeout=5) as r:
+                    sdetail = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(sdetail["session_id"], sid)
+
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(f"{base}/api/sessions/../frames/x.jpg", timeout=5)
+                self.assertIn(ctx.exception.code, (400, 404))
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
