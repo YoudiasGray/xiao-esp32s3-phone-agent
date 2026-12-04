@@ -1,0 +1,1110 @@
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <ESPmDNS.h>
+#include <NimBLEDevice.h>
+#include <NimBLEHIDDevice.h>
+#include <Preferences.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <esp_chip_info.h>
+#include <esp_mac.h>
+#include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <vector>
+
+#include "web_ui.h"
+
+#ifndef LED_BUILTIN
+#define LED_BUILTIN 21
+#endif
+
+static const char* FW_NAME = "xiao-s3-plus-ble-web";
+static const char* MDNS_HOST = "xiao-hid";
+static const char* AP_SSID = "XIAO-S3-Setup";
+static const char* AP_PASS = "12345678";
+
+// Custom BLE Provisioning & Control GATT Service (Nordic UART-style UUIDs)
+static const char* CFG_SVC_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+static const char* CFG_RX_UUID  = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+static const char* CFG_TX_UUID  = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+
+// Composite HID Report Map:
+//   Report ID 1: Standard 8-byte Boot Keyboard + 1-byte LED Output
+//   Report ID 2: Relative Mouse (3 buttons, X, Y, Wheel)
+static const uint8_t HID_REPORT_MAP[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01,
+    0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xC0,
+
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01,
+    0xA1, 0x00, 0x85, 0x02,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00,
+    0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+    0xC0, 0xC0
+};
+
+// Persistent settings
+static Preferences prefs;
+static uint8_t cfgBleSlot = 1;  // 1..3
+static String cfgSlotNames[4] = {"", "Android/Phone 1", "iPhone/Tablet 2", "PC/Other 3"};
+static String cfgWifiSsid = "";
+static String cfgWifiPass = "";
+static String cfgApiToken = "";
+
+// Runtime state
+static bool ledState = false;
+static uint8_t currentMouseButtons = 0;
+static bool mdnsStarted = false;
+static bool apActive = false;
+static bool staConnecting = false;
+static uint32_t staConnectStartMs = 0;
+static uint32_t staAttemptDisconnects = 0;
+static uint32_t lastWifiRetryMs = 0;
+static uint8_t lastWifiReason = 0;
+static uint32_t wifiDisconnectCount = 0;
+static uint32_t lastBleWatchdogMs = 0;
+static bool pendingRestart = false;
+static uint32_t restartAtMs = 0;
+
+// NimBLE handles
+static NimBLEServer* pServer = nullptr;
+static NimBLEHIDDevice* pHid = nullptr;
+static NimBLECharacteristic* inputKbd = nullptr;
+static NimBLECharacteristic* outputKbd = nullptr;
+static NimBLECharacteristic* inputMouse = nullptr;
+static NimBLECharacteristic* cfgRxChr = nullptr;
+static NimBLECharacteristic* cfgTxChr = nullptr;
+
+static volatile bool bleConnected = false;
+static volatile bool bleEncrypted = false;
+static volatile uint16_t bleMtu = 23;
+static String blePeerAddr = "";
+static String activeBleName = "XIAO-HID-S1";
+static uint8_t baseEfuseMac[6] = {0};
+
+// Thread-safe BLE RX queue
+static SemaphoreHandle_t bleRxMutex = nullptr;
+static String bleRxAccum;
+static std::vector<String> bleCmdQueue;
+
+// HTTP Server
+static WebServer httpServer(80);
+
+static void setLed(bool on) {
+    ledState = on;
+    digitalWrite(LED_BUILTIN, on ? LOW : HIGH);
+}
+
+static void formatMac(const uint8_t* mac, char* out, size_t len) {
+    snprintf(out, len, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+// Compute static random BLE address for slot 1..3.
+// NimBLE expects little-endian bytes for setOwnAddr(); MSB byte[5] must have bits [7:6] = 11.
+static void computeSlotBleAddr(uint8_t slot, uint8_t outAddrLE[6], String& outStrBE) {
+    uint8_t be[6];
+    memcpy(be, baseEfuseMac, 6);
+    be[5] ^= static_cast<uint8_t>((slot * 0x17) + 0x05);
+    be[4] ^= static_cast<uint8_t>(slot * 0x09);
+    be[0] |= 0xC0;
+    for (int i = 0; i < 6; ++i) {
+        outAddrLE[i] = be[5 - i];
+    }
+    char buf[20];
+    formatMac(be, buf, sizeof(buf));
+    outStrBE = String(buf);
+}
+
+static String slotBleNameFor(uint8_t slot) {
+    return String("XIAO-HID-S") + String(slot);
+}
+
+static const char* wifiReasonToText(uint8_t reason) {
+    switch (reason) {
+        case 0: return "";
+        case 2: return "认证过期";
+        case 15: return "握手超时/密码错误";
+        case 201: return "未找到热点";
+        case 202: return "认证失败/密码错误";
+        case 203: return "关联失败";
+        case 204: return "四次握手超时";
+        case 205: return "连接失败";
+        default: return "连接断开";
+    }
+}
+
+static void loadConfig() {
+    prefs.begin("xiao_cfg", false);
+    cfgBleSlot = static_cast<uint8_t>(constrain(prefs.getUChar("ble_slot", 1), 1, 3));
+    cfgSlotNames[1] = prefs.getString("slot1_name", "Android/Phone 1");
+    cfgSlotNames[2] = prefs.getString("slot2_name", "iPhone/Tablet 2");
+    cfgSlotNames[3] = prefs.getString("slot3_name", "PC/Other 3");
+    cfgWifiSsid = prefs.getString("wifi_ssid", "");
+    cfgWifiPass = prefs.getString("wifi_pass", "");
+    cfgApiToken = prefs.getString("api_token", "");
+    prefs.end();
+}
+
+static void saveStringPref(const char* key, const String& val) {
+    prefs.begin("xiao_cfg", false);
+    prefs.putString(key, val);
+    prefs.end();
+}
+
+static void saveUCharPref(const char* key, uint8_t val) {
+    prefs.begin("xiao_cfg", false);
+    prefs.putUChar(key, val);
+    prefs.end();
+}
+
+class HidServerCallbacks : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
+        bleConnected = true;
+        bleEncrypted = connInfo.isEncrypted();
+        blePeerAddr = String(connInfo.getAddress().toString().c_str());
+        server->updateConnParams(connInfo.getConnHandle(), 6, 12, 0, 200);
+    }
+
+    void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
+        (void)server;
+        (void)connInfo;
+        (void)reason;
+        bleConnected = false;
+        bleEncrypted = false;
+        bleMtu = 23;
+        blePeerAddr = "";
+        currentMouseButtons = 0;
+        NimBLEDevice::startAdvertising();
+    }
+
+    void onMTUChange(uint16_t mtu, NimBLEConnInfo& connInfo) override {
+        (void)connInfo;
+        bleMtu = mtu;
+    }
+
+    void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+        bleEncrypted = connInfo.isEncrypted();
+        blePeerAddr = String(connInfo.getAddress().toString().c_str());
+    }
+};
+
+class CfgRxCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
+        (void)connInfo;
+        std::string val = pCharacteristic->getValue();
+        if (val.empty()) return;
+        if (xSemaphoreTake(bleRxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            for (char c : val) {
+                if (c == '\r') continue;
+                if (c == '\n') {
+                    bleRxAccum.trim();
+                    if (bleRxAccum.length() > 0) {
+                        bleCmdQueue.push_back(bleRxAccum);
+                        bleRxAccum = "";
+                    }
+                } else if (bleRxAccum.length() < 2048) {
+                    bleRxAccum += c;
+                }
+            }
+            String trimmed = bleRxAccum;
+            trimmed.trim();
+            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                bleCmdQueue.push_back(trimmed);
+                bleRxAccum = "";
+            }
+            xSemaphoreGive(bleRxMutex);
+        }
+    }
+};
+
+static HidServerCallbacks serverCallbacks;
+static CfgRxCallbacks cfgRxCallbacks;
+
+static void initBleStack() {
+    activeBleName = slotBleNameFor(cfgBleSlot);
+    uint8_t slotAddrLE[6];
+    String slotAddrStr;
+    computeSlotBleAddr(cfgBleSlot, slotAddrLE, slotAddrStr);
+
+    NimBLEDevice::init(activeBleName.c_str());
+    NimBLEDevice::setOwnAddr(slotAddrLE);
+    NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
+    NimBLEDevice::setMTU(247);
+    NimBLEDevice::setSecurityAuth(true, false, true);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+
+    pServer = NimBLEDevice::createServer();
+    pServer->setCallbacks(&serverCallbacks);
+
+    // HID Service (0x1812)
+    pHid = new NimBLEHIDDevice(pServer);
+    inputKbd = pHid->getInputReport(1);
+    outputKbd = pHid->getOutputReport(1);
+    inputMouse = pHid->getInputReport(2);
+    pHid->setManufacturer("Seeed Studio");
+    pHid->setPnp(0x02, 0x2886, 0x0056, 0x0300);
+    pHid->setHidInfo(0x00, 0x02);
+    pHid->setReportMap(const_cast<uint8_t*>(HID_REPORT_MAP), sizeof(HID_REPORT_MAP));
+    pHid->setBatteryLevel(100);
+
+    // Custom Config & Provisioning Service
+    NimBLEService* cfgSvc = pServer->createService(CFG_SVC_UUID);
+    cfgRxChr = cfgSvc->createCharacteristic(
+        CFG_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+    cfgRxChr->setCallbacks(&cfgRxCallbacks);
+    cfgTxChr = cfgSvc->createCharacteristic(
+        CFG_TX_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+    cfgTxChr->setValue("{\"ready\":true}");
+
+    pServer->start();
+
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->setAppearance(GENERIC_HID);
+    adv->addServiceUUID(pHid->getHidService()->getUUID());
+    adv->setName(activeBleName.c_str());
+
+    NimBLEAdvertisementData scanResp;
+    scanResp.setName(activeBleName.c_str());
+    scanResp.addServiceUUID(NimBLEUUID(CFG_SVC_UUID));
+    adv->setScanResponseData(scanResp);
+    adv->enableScanResponse(true);
+    adv->start();
+}
+
+static void sendBleNotifyJson(const String& jsonStr) {
+    if (!bleConnected || !cfgTxChr) return;
+    String line = jsonStr + "\n";
+    size_t maxChunk = (bleMtu >= 30) ? min<size_t>(bleMtu - 3, 180) : 20;
+    const char* raw = line.c_str();
+    size_t total = line.length();
+    size_t off = 0;
+    while (off < total) {
+        size_t len = min(maxChunk, total - off);
+        cfgTxChr->setValue(reinterpret_cast<const uint8_t*>(raw + off), len);
+        cfgTxChr->notify();
+        off += len;
+        if (off < total) delay(12);
+    }
+}
+
+static void sendMouseReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+    uint8_t report[4] = {
+        static_cast<uint8_t>(buttons & 0x07),
+        static_cast<uint8_t>(dx),
+        static_cast<uint8_t>(dy),
+        static_cast<uint8_t>(wheel),
+    };
+    inputMouse->setValue(report, sizeof(report));
+    inputMouse->notify();
+}
+
+static void moveMouseChunked(uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel) {
+    if (dx == 0 && dy == 0 && wheel == 0) {
+        sendMouseReport(buttons, 0, 0, 0);
+        return;
+    }
+    while (dx != 0 || dy != 0 || wheel != 0) {
+        int8_t sx = static_cast<int8_t>(constrain(dx, -127, 127));
+        int8_t sy = static_cast<int8_t>(constrain(dy, -127, 127));
+        int8_t sw = static_cast<int8_t>(constrain(wheel, -127, 127));
+        sendMouseReport(buttons, sx, sy, sw);
+        dx -= sx;
+        dy -= sy;
+        wheel -= sw;
+        if (dx != 0 || dy != 0 || wheel != 0) delay(8);
+    }
+}
+
+static uint8_t parseMouseButton(const char* name) {
+    if (!name) return 0x01;
+    if (strcasecmp(name, "right") == 0) return 0x02;
+    if (strcasecmp(name, "middle") == 0) return 0x04;
+    return 0x01;
+}
+
+static void sendKeyboardReport(uint8_t mods, uint8_t keycode) {
+    uint8_t report[8] = {mods, 0x00, keycode, 0x00, 0x00, 0x00, 0x00, 0x00};
+    inputKbd->setValue(report, sizeof(report));
+    inputKbd->notify();
+}
+
+static bool asciiToHid(char c, uint8_t& keycode, bool& shift) {
+    shift = false;
+    if (c >= 'a' && c <= 'z') { keycode = 0x04 + (c - 'a'); return true; }
+    if (c >= 'A' && c <= 'Z') { keycode = 0x04 + (c - 'A'); shift = true; return true; }
+    if (c >= '1' && c <= '9') { keycode = 0x1E + (c - '1'); return true; }
+    switch (c) {
+        case '0': keycode = 0x27; return true;
+        case '\n':
+        case '\r': keycode = 0x28; return true;
+        case '\t': keycode = 0x2B; return true;
+        case ' ': keycode = 0x2C; return true;
+        case '-': keycode = 0x2D; return true;
+        case '_': keycode = 0x2D; shift = true; return true;
+        case '=': keycode = 0x2E; return true;
+        case '+': keycode = 0x2E; shift = true; return true;
+        case '[': keycode = 0x2F; return true;
+        case '{': keycode = 0x2F; shift = true; return true;
+        case ']': keycode = 0x30; return true;
+        case '}': keycode = 0x30; shift = true; return true;
+        case '\\': keycode = 0x31; return true;
+        case '|': keycode = 0x31; shift = true; return true;
+        case ';': keycode = 0x33; return true;
+        case ':': keycode = 0x33; shift = true; return true;
+        case '\'': keycode = 0x34; return true;
+        case '"': keycode = 0x34; shift = true; return true;
+        case '`': keycode = 0x35; return true;
+        case '~': keycode = 0x35; shift = true; return true;
+        case ',': keycode = 0x36; return true;
+        case '<': keycode = 0x36; shift = true; return true;
+        case '.': keycode = 0x37; return true;
+        case '>': keycode = 0x37; shift = true; return true;
+        case '/': keycode = 0x38; return true;
+        case '?': keycode = 0x38; shift = true; return true;
+        case '!': keycode = 0x1E; shift = true; return true;
+        case '@': keycode = 0x1F; shift = true; return true;
+        case '#': keycode = 0x20; shift = true; return true;
+        case '$': keycode = 0x21; shift = true; return true;
+        case '%': keycode = 0x22; shift = true; return true;
+        case '^': keycode = 0x23; shift = true; return true;
+        case '&': keycode = 0x24; shift = true; return true;
+        case '*': keycode = 0x25; shift = true; return true;
+        case '(': keycode = 0x26; shift = true; return true;
+        case ')': keycode = 0x27; shift = true; return true;
+        default: return false;
+    }
+}
+
+static bool namedKeyToHid(const char* name, uint8_t& keycode, uint8_t& implicitMod) {
+    implicitMod = 0;
+    if (!name || !name[0]) return false;
+    if (strlen(name) == 1) {
+        bool shift = false;
+        if (asciiToHid(name[0], keycode, shift)) {
+            if (shift) implicitMod = 0x02;
+            return true;
+        }
+        return false;
+    }
+    if (strcasecmp(name, "ENTER") == 0 || strcasecmp(name, "RETURN") == 0) { keycode = 0x28; return true; }
+    if (strcasecmp(name, "ESC") == 0 || strcasecmp(name, "ESCAPE") == 0) { keycode = 0x29; return true; }
+    if (strcasecmp(name, "BACKSPACE") == 0 || strcasecmp(name, "BS") == 0) { keycode = 0x2A; return true; }
+    if (strcasecmp(name, "TAB") == 0) { keycode = 0x2B; return true; }
+    if (strcasecmp(name, "SPACE") == 0) { keycode = 0x2C; return true; }
+    if (strcasecmp(name, "CAPSLOCK") == 0) { keycode = 0x39; return true; }
+    if (strcasecmp(name, "F1") == 0) { keycode = 0x3A; return true; }
+    if (strcasecmp(name, "F2") == 0) { keycode = 0x3B; return true; }
+    if (strcasecmp(name, "F3") == 0) { keycode = 0x3C; return true; }
+    if (strcasecmp(name, "F4") == 0) { keycode = 0x3D; return true; }
+    if (strcasecmp(name, "F5") == 0) { keycode = 0x3E; return true; }
+    if (strcasecmp(name, "F6") == 0) { keycode = 0x3F; return true; }
+    if (strcasecmp(name, "F7") == 0) { keycode = 0x40; return true; }
+    if (strcasecmp(name, "F8") == 0) { keycode = 0x41; return true; }
+    if (strcasecmp(name, "F9") == 0) { keycode = 0x42; return true; }
+    if (strcasecmp(name, "F10") == 0) { keycode = 0x43; return true; }
+    if (strcasecmp(name, "F11") == 0) { keycode = 0x44; return true; }
+    if (strcasecmp(name, "F12") == 0) { keycode = 0x45; return true; }
+    if (strcasecmp(name, "HOME") == 0) { keycode = 0x4A; return true; }
+    if (strcasecmp(name, "PGUP") == 0 || strcasecmp(name, "PAGEUP") == 0) { keycode = 0x4B; return true; }
+    if (strcasecmp(name, "DELETE") == 0 || strcasecmp(name, "DEL") == 0) { keycode = 0x4C; return true; }
+    if (strcasecmp(name, "END") == 0) { keycode = 0x4D; return true; }
+    if (strcasecmp(name, "PGDN") == 0 || strcasecmp(name, "PAGEDOWN") == 0) { keycode = 0x4E; return true; }
+    if (strcasecmp(name, "RIGHT") == 0) { keycode = 0x4F; return true; }
+    if (strcasecmp(name, "LEFT") == 0) { keycode = 0x50; return true; }
+    if (strcasecmp(name, "DOWN") == 0) { keycode = 0x51; return true; }
+    if (strcasecmp(name, "UP") == 0) { keycode = 0x52; return true; }
+    if (strcasecmp(name, "GUI") == 0 || strcasecmp(name, "WIN") == 0 || strcasecmp(name, "CMD") == 0) {
+        keycode = 0x00;
+        implicitMod = 0x08;
+        return true;
+    }
+    return false;
+}
+
+static void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        lastWifiReason = info.wifi_sta_disconnected.reason;
+        ++wifiDisconnectCount;
+        ++staAttemptDisconnects;
+    } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+        lastWifiReason = 0;
+        staAttemptDisconnects = 0;
+    }
+}
+
+static void startFallbackAp() {
+    if (apActive) return;
+    WiFi.mode(cfgWifiSsid.length() > 0 ? WIFI_AP_STA : WIFI_AP);
+    WiFi.softAPConfig(IPAddress(192, 168, 144, 1), IPAddress(192, 168, 144, 1), IPAddress(255, 255, 255, 0));
+    WiFi.softAP(AP_SSID, AP_PASS);
+    apActive = true;
+}
+
+static void stopFallbackAp() {
+    if (!apActive) return;
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    apActive = false;
+}
+
+static void beginStaAttempt() {
+    stopFallbackAp();
+    WiFi.disconnect(false);
+    delay(40);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(false);
+    WiFi.setHostname(MDNS_HOST);
+    staAttemptDisconnects = 0;
+    staConnecting = true;
+    staConnectStartMs = millis();
+    lastWifiRetryMs = millis();
+    WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
+}
+
+static void startWifiOnBoot() {
+    WiFi.onEvent(onWifiEvent);
+    if (cfgWifiSsid.length() > 0) {
+        beginStaAttempt();
+    } else {
+        startFallbackAp();
+    }
+}
+
+static void serviceWifiAndMdns() {
+    if (WiFi.status() == WL_CONNECTED) {
+        if (staConnecting) {
+            staConnecting = false;
+            if (apActive) stopFallbackAp();
+        }
+        if (!mdnsStarted) {
+            if (MDNS.begin(MDNS_HOST)) {
+                MDNS.addService("http", "tcp", 80);
+                mdnsStarted = true;
+            }
+        }
+        return;
+    }
+
+    if (staConnecting) {
+        bool timedOut = (millis() - staConnectStartMs > 12000);
+        bool tooManyFails = (staAttemptDisconnects >= 3);
+        if (timedOut || tooManyFails) {
+            staConnecting = false;
+            WiFi.disconnect(false);
+            lastWifiRetryMs = millis();
+            if (!apActive) startFallbackAp();
+        }
+    } else if (cfgWifiSsid.length() > 0 && (millis() - lastWifiRetryMs > 60000)) {
+        // Gentle background retry every 60s without hammering the radio
+        lastWifiRetryMs = millis();
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.setAutoReconnect(false);
+        WiFi.setHostname(MDNS_HOST);
+        staAttemptDisconnects = 0;
+        staConnecting = true;
+        staConnectStartMs = millis();
+        WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
+    }
+}
+
+static void populateWifiStatus(JsonDocument& resp) {
+    bool connected = (WiFi.status() == WL_CONNECTED);
+    resp["wifi_configured"] = cfgWifiSsid.length() > 0;
+    resp["wifi_ssid"] = cfgWifiSsid;
+    resp["wifi_connected"] = connected;
+    resp["wifi_status_code"] = static_cast<int>(WiFi.status());
+    resp["wifi_last_reason"] = lastWifiReason;
+    resp["wifi_last_reason_text"] = connected ? "" : wifiReasonToText(lastWifiReason);
+    resp["wifi_disconnects"] = wifiDisconnectCount;
+    resp["wifi_ip"] = connected ? WiFi.localIP().toString() : "";
+    resp["wifi_rssi"] = connected ? WiFi.RSSI() : 0;
+    resp["ap_active"] = apActive;
+    resp["ap_ssid"] = apActive ? AP_SSID : "";
+    resp["ap_ip"] = apActive ? WiFi.softAPIP().toString() : "";
+    resp["mdns"] = MDNS_HOST;
+    char macBuf[20];
+    formatMac(baseEfuseMac, macBuf, sizeof(macBuf));
+    resp["mac"] = macBuf;
+}
+
+static void populateBleStatus(JsonDocument& resp) {
+    bool bleInit = NimBLEDevice::isInitialized();
+    resp["ble_initialized"] = bleInit;
+    resp["ble_slot"] = cfgBleSlot;
+    resp["ble_name"] = activeBleName;
+    resp["ble_advertising"] = bleInit ? NimBLEDevice::getAdvertising()->isAdvertising() : false;
+    resp["ble_connected"] = bleConnected;
+    resp["ble_encrypted"] = bleEncrypted;
+    resp["ble_bonds"] = bleInit ? NimBLEDevice::getNumBonds() : 0;
+    resp["ble_peer"] = blePeerAddr;
+}
+
+static void populateSlots(JsonDocument& resp) {
+    JsonArray arr = resp["slots"].to<JsonArray>();
+    for (uint8_t s = 1; s <= 3; ++s) {
+        uint8_t addrLE[6];
+        String addrStr;
+        computeSlotBleAddr(s, addrLE, addrStr);
+        JsonObject item = arr.add<JsonObject>();
+        item["slot"] = s;
+        item["name"] = cfgSlotNames[s];
+        item["ble_name"] = slotBleNameFor(s);
+        item["ble_addr"] = addrStr;
+        item["active"] = (s == cfgBleSlot);
+    }
+}
+
+static void populateFullStatus(JsonDocument& resp) {
+    esp_chip_info_t chipInfo;
+    esp_chip_info(&chipInfo);
+    resp["ok"] = true;
+    resp["fw"] = FW_NAME;
+    resp["chip_model"] = ESP.getChipModel();
+    resp["chip_rev"] = ESP.getChipRevision();
+    resp["chip_cores"] = chipInfo.cores;
+    resp["cpu_mhz"] = ESP.getCpuFreqMHz();
+    resp["flash_size"] = ESP.getFlashChipSize();
+    resp["psram_found"] = psramFound();
+    resp["psram_size"] = ESP.getPsramSize();
+    resp["psram_free"] = ESP.getFreePsram();
+    resp["heap_free"] = ESP.getFreeHeap();
+    resp["temp_c"] = roundf(temperatureRead() * 100.0f) / 100.0f;
+    resp["led_on"] = ledState;
+    resp["out_mode"] = "ble";
+    resp["token_required"] = cfgApiToken.length() > 0;
+    populateWifiStatus(resp);
+    populateBleStatus(resp);
+    populateSlots(resp);
+}
+
+static void scheduleRestart() {
+    pendingRestart = true;
+    restartAtMs = millis() + 350;
+}
+
+static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
+    const char* cmd = req["cmd"] | "";
+    if (!bleConnected || !inputMouse || !inputKbd) {
+        resp["ok"] = false;
+        resp["error"] = "ble_not_connected";
+        return false;
+    }
+    if (strcmp(cmd, "mouse_move") == 0) {
+        int32_t dx = req["dx"] | 0;
+        int32_t dy = req["dy"] | 0;
+        int32_t wheel = req["wheel"] | 0;
+        moveMouseChunked(currentMouseButtons, dx, dy, wheel);
+        resp["ok"] = true;
+        resp["dx"] = dx;
+        resp["dy"] = dy;
+        resp["wheel"] = wheel;
+        return true;
+    }
+    if (strcmp(cmd, "mouse_click") == 0) {
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        int count = constrain(static_cast<int>(req["count"] | 1), 1, 5);
+        for (int i = 0; i < count; ++i) {
+            sendMouseReport(currentMouseButtons | btn, 0, 0, 0);
+            delay(35);
+            sendMouseReport(currentMouseButtons, 0, 0, 0);
+            if (i + 1 < count) delay(70);
+        }
+        resp["ok"] = true;
+        resp["count"] = count;
+        return true;
+    }
+    if (strcmp(cmd, "mouse_down") == 0) {
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        currentMouseButtons |= btn;
+        sendMouseReport(currentMouseButtons, 0, 0, 0);
+        resp["ok"] = true;
+        resp["buttons"] = currentMouseButtons;
+        return true;
+    }
+    if (strcmp(cmd, "mouse_up") == 0) {
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        currentMouseButtons &= ~btn;
+        sendMouseReport(currentMouseButtons, 0, 0, 0);
+        resp["ok"] = true;
+        resp["buttons"] = currentMouseButtons;
+        return true;
+    }
+    if (strcmp(cmd, "mouse_drag") == 0) {
+        uint8_t btn = parseMouseButton(req["button"] | "left");
+        int32_t dx = req["dx"] | 0;
+        int32_t dy = req["dy"] | 0;
+        int steps = constrain(static_cast<int>(req["steps"] | 10), 1, 100);
+        uint8_t held = currentMouseButtons | btn;
+        sendMouseReport(held, 0, 0, 0);
+        delay(40);
+        int32_t sentX = 0, sentY = 0;
+        for (int s = 1; s <= steps; ++s) {
+            int32_t tx = (dx * s) / steps;
+            int32_t ty = (dy * s) / steps;
+            moveMouseChunked(held, tx - sentX, ty - sentY, 0);
+            sentX = tx;
+            sentY = ty;
+            delay(15);
+        }
+        delay(30);
+        sendMouseReport(currentMouseButtons, 0, 0, 0);
+        resp["ok"] = true;
+        resp["dx"] = dx;
+        resp["dy"] = dy;
+        return true;
+    }
+    if (strcmp(cmd, "key_tap") == 0) {
+        const char* keyName = req["key"] | "";
+        uint8_t keycode = 0, mods = 0;
+        if (!namedKeyToHid(keyName, keycode, mods)) {
+            resp["ok"] = false;
+            resp["error"] = "unsupported_key";
+            return false;
+        }
+        if (req["mods"].is<JsonArrayConst>()) {
+            for (JsonVariantConst v : req["mods"].as<JsonArrayConst>()) {
+                const char* m = v | "";
+                if (strcasecmp(m, "CTRL") == 0 || strcasecmp(m, "LCTRL") == 0) mods |= 0x01;
+                else if (strcasecmp(m, "SHIFT") == 0 || strcasecmp(m, "LSHIFT") == 0) mods |= 0x02;
+                else if (strcasecmp(m, "ALT") == 0 || strcasecmp(m, "LALT") == 0) mods |= 0x04;
+                else if (strcasecmp(m, "GUI") == 0 || strcasecmp(m, "WIN") == 0 || strcasecmp(m, "CMD") == 0) mods |= 0x08;
+            }
+        }
+        sendKeyboardReport(mods, keycode);
+        delay(30);
+        sendKeyboardReport(0, 0);
+        resp["ok"] = true;
+        resp["key"] = keyName;
+        return true;
+    }
+    if (strcmp(cmd, "key_text") == 0) {
+        const char* text = req["text"] | "";
+        size_t typed = 0, skipped = 0;
+        for (const char* p = text; *p != '\0'; ++p) {
+            uint8_t keycode = 0;
+            bool shift = false;
+            if (asciiToHid(*p, keycode, shift)) {
+                sendKeyboardReport(shift ? 0x02 : 0x00, keycode);
+                delay(18);
+                sendKeyboardReport(0, 0);
+                delay(18);
+                ++typed;
+            } else {
+                ++skipped;
+            }
+        }
+        resp["ok"] = true;
+        resp["typed"] = typed;
+        resp["skipped"] = skipped;
+        return true;
+    }
+    resp["ok"] = false;
+    resp["error"] = "unknown_hid_cmd";
+    return false;
+}
+
+static String processCommandDoc(const JsonDocument& req) {
+    JsonDocument resp;
+    const char* cmd = req["cmd"] | "";
+    resp["cmd"] = cmd;
+
+    if (strcmp(cmd, "ping") == 0) {
+        resp["ok"] = true;
+        resp["uptime_ms"] = millis();
+        resp["fw"] = FW_NAME;
+        resp["out_mode"] = "ble";
+    } else if (strcmp(cmd, "info") == 0 || strcmp(cmd, "config_get") == 0) {
+        populateFullStatus(resp);
+    } else if (strcmp(cmd, "psram_test") == 0) {
+        size_t kb = req["kb"] | 1024;
+        if (kb < 1 || kb > 6144) {
+            resp["ok"] = false;
+            resp["error"] = "kb must be between 1 and 6144";
+        } else {
+            size_t bytes = kb * 1024;
+            uint32_t t0 = millis();
+            uint8_t* buf = static_cast<uint8_t*>(ps_malloc(bytes));
+            if (!buf) {
+                resp["ok"] = false;
+                resp["error"] = "ps_malloc_failed";
+            } else {
+                for (size_t i = 0; i < bytes; ++i) buf[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+                size_t errors = 0;
+                for (size_t i = 0; i < bytes; ++i) {
+                    if (buf[i] != static_cast<uint8_t>((i * 131 + 17) & 0xFF)) ++errors;
+                }
+                free(buf);
+                resp["ok"] = (errors == 0);
+                resp["kb"] = kb;
+                resp["elapsed_ms"] = millis() - t0;
+                resp["errors"] = errors;
+            }
+        }
+    } else if (strcmp(cmd, "led") == 0) {
+        const char* state = req["state"] | "on";
+        if (strcmp(state, "on") == 0) { setLed(true); resp["ok"] = true; resp["led_on"] = true; }
+        else if (strcmp(state, "off") == 0) { setLed(false); resp["ok"] = true; resp["led_on"] = false; }
+        else if (strcmp(state, "blink") == 0) {
+            int count = constrain(static_cast<int>(req["count"] | 3), 1, 20);
+            bool prev = ledState;
+            for (int i = 0; i < count; ++i) { setLed(true); delay(120); setLed(false); delay(120); }
+            setLed(prev);
+            resp["ok"] = true;
+            resp["count"] = count;
+        } else {
+            resp["ok"] = false;
+            resp["error"] = "unknown_led_state";
+        }
+    } else if (strcmp(cmd, "wifi_scan") == 0) {
+        int maxResults = constrain(static_cast<int>(req["max_results"] | 15), 1, 30);
+        WiFi.mode(apActive ? WIFI_AP_STA : WIFI_STA);
+        delay(40);
+        int found = WiFi.scanNetworks(false, true);
+        if (found < 0) {
+            resp["ok"] = false;
+            resp["error"] = "wifi_scan_failed";
+            resp["code"] = found;
+        } else {
+            int* order = static_cast<int*>(malloc(sizeof(int) * max(found, 1)));
+            for (int i = 0; i < found; ++i) order[i] = i;
+            for (int i = 0; i < found; ++i) {
+                for (int j = i + 1; j < found; ++j) {
+                    if (WiFi.RSSI(order[j]) > WiFi.RSSI(order[i])) {
+                        int t = order[i]; order[i] = order[j]; order[j] = t;
+                    }
+                }
+            }
+            resp["ok"] = true;
+            resp["total_found"] = found;
+            JsonArray arr = resp["networks"].to<JsonArray>();
+            int limit = min(found, maxResults);
+            for (int k = 0; k < limit; ++k) {
+                int idx = order[k];
+                JsonObject item = arr.add<JsonObject>();
+                item["ssid"] = WiFi.SSID(idx);
+                item["rssi"] = WiFi.RSSI(idx);
+                item["ch"] = WiFi.channel(idx);
+                item["enc"] = static_cast<int>(WiFi.encryptionType(idx));
+            }
+            free(order);
+            WiFi.scanDelete();
+        }
+    } else if (strcmp(cmd, "wifi_connect") == 0) {
+        String ssid = req["ssid"] | "";
+        String pass = req["password"] | "";
+        if (ssid.length() == 0) {
+            resp["ok"] = false;
+            resp["error"] = "ssid_required";
+        } else {
+            cfgWifiSsid = ssid;
+            cfgWifiPass = pass;
+            saveStringPref("wifi_ssid", cfgWifiSsid);
+            saveStringPref("wifi_pass", cfgWifiPass);
+            lastWifiReason = 0;
+            beginStaAttempt();
+
+            uint32_t waitMs = constrain(static_cast<uint32_t>(req["wait_ms"] | 12000), 1000, 20000);
+            uint32_t deadline = millis() + waitMs;
+            while (WiFi.status() != WL_CONNECTED && millis() < deadline) {
+                if (staAttemptDisconnects >= 3) break;
+                delay(150);
+            }
+            serviceWifiAndMdns();
+            resp["ok"] = true;
+            populateWifiStatus(resp);
+        }
+    } else if (strcmp(cmd, "wifi_status") == 0) {
+        resp["ok"] = true;
+        populateWifiStatus(resp);
+    } else if (strcmp(cmd, "wifi_forget") == 0) {
+        cfgWifiSsid = "";
+        cfgWifiPass = "";
+        lastWifiReason = 0;
+        staAttemptDisconnects = 0;
+        saveStringPref("wifi_ssid", "");
+        saveStringPref("wifi_pass", "");
+        WiFi.disconnect(true, true);
+        staConnecting = false;
+        startFallbackAp();
+        resp["ok"] = true;
+        populateWifiStatus(resp);
+    } else if (strcmp(cmd, "ble_status") == 0) {
+        resp["ok"] = true;
+        resp["out_mode"] = "ble";
+        populateBleStatus(resp);
+        populateSlots(resp);
+    } else if (strcmp(cmd, "ble_clear_bonds") == 0) {
+        if (NimBLEDevice::isInitialized()) {
+            NimBLEDevice::deleteAllBonds();
+            if (!bleConnected && !NimBLEDevice::getAdvertising()->isAdvertising()) {
+                NimBLEDevice::startAdvertising();
+            }
+        }
+        resp["ok"] = true;
+        populateBleStatus(resp);
+    } else if (strcmp(cmd, "set_slot") == 0) {
+        int slot = req["slot"] | 0;
+        if (slot < 1 || slot > 3) {
+            resp["ok"] = false;
+            resp["error"] = "slot must be 1..3";
+        } else {
+            if (req["name"].is<const char*>()) {
+                String n = req["name"] | "";
+                if (n.length() > 0) {
+                    cfgSlotNames[slot] = n;
+                    String k = String("slot") + String(slot) + "_name";
+                    saveStringPref(k.c_str(), n);
+                }
+            }
+            bool changed = (static_cast<uint8_t>(slot) != cfgBleSlot);
+            cfgBleSlot = static_cast<uint8_t>(slot);
+            saveUCharPref("ble_slot", cfgBleSlot);
+            resp["ok"] = true;
+            resp["ble_slot"] = cfgBleSlot;
+            resp["rebooting"] = changed;
+            populateSlots(resp);
+            if (changed) scheduleRestart();
+        }
+    } else if (strcmp(cmd, "rename_slot") == 0) {
+        int slot = req["slot"] | 0;
+        String name = req["name"] | "";
+        if (slot < 1 || slot > 3 || name.length() == 0) {
+            resp["ok"] = false;
+            resp["error"] = "valid slot (1..3) and non-empty name required";
+        } else {
+            cfgSlotNames[slot] = name;
+            String k = String("slot") + String(slot) + "_name";
+            saveStringPref(k.c_str(), name);
+            resp["ok"] = true;
+            populateSlots(resp);
+        }
+    } else if (strcmp(cmd, "set_token") == 0) {
+        cfgApiToken = req["token"] | "";
+        saveStringPref("api_token", cfgApiToken);
+        resp["ok"] = true;
+        resp["token_required"] = cfgApiToken.length() > 0;
+    } else if (strcmp(cmd, "hid_batch") == 0) {
+        if (!req["steps"].is<JsonArrayConst>()) {
+            resp["ok"] = false;
+            resp["error"] = "steps array required";
+        } else {
+            int done = 0;
+            bool allOk = true;
+            String lastErr = "";
+            for (JsonVariantConst step : req["steps"].as<JsonArrayConst>()) {
+                const char* scmd = step["cmd"] | "";
+                if (strcmp(scmd, "wait") == 0) {
+                    int ms = constrain(static_cast<int>(step["ms"] | 100), 1, 5000);
+                    delay(ms);
+                    ++done;
+                } else {
+                    JsonDocument tmp;
+                    JsonObject obj = tmp.to<JsonObject>();
+                    if (!executeHidSingle(step, obj)) {
+                        allOk = false;
+                        lastErr = obj["error"] | "step_failed";
+                        break;
+                    }
+                    ++done;
+                }
+            }
+            resp["ok"] = allOk;
+            resp["steps_done"] = done;
+            if (!allOk) resp["error"] = lastErr;
+        }
+    } else if (
+        strcmp(cmd, "mouse_move") == 0 || strcmp(cmd, "mouse_click") == 0 ||
+        strcmp(cmd, "mouse_down") == 0 || strcmp(cmd, "mouse_up") == 0 ||
+        strcmp(cmd, "mouse_drag") == 0 || strcmp(cmd, "key_tap") == 0 ||
+        strcmp(cmd, "key_text") == 0
+    ) {
+        JsonObject obj = resp.as<JsonObject>();
+        executeHidSingle(req.as<JsonVariantConst>(), obj);
+    } else {
+        resp["ok"] = false;
+        resp["error"] = "unknown_cmd";
+    }
+
+    String out;
+    serializeJson(resp, out);
+    return out;
+}
+
+static String processCommandJsonText(const String& line) {
+    JsonDocument req;
+    DeserializationError err = deserializeJson(req, line);
+    if (err) {
+        JsonDocument resp;
+        resp["ok"] = false;
+        resp["error"] = String("invalid_json: ") + err.c_str();
+        String out;
+        serializeJson(resp, out);
+        return out;
+    }
+    return processCommandDoc(req);
+}
+
+static void sendCorsHeaders() {
+    httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+    httpServer.sendHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    httpServer.sendHeader("Access-Control-Allow-Headers", "Content-Type,X-API-Token,Authorization");
+}
+
+static bool checkHttpAuth() {
+    if (cfgApiToken.length() == 0) return true;
+    String tok = httpServer.header("X-API-Token");
+    if (tok == cfgApiToken) return true;
+    String auth = httpServer.header("Authorization");
+    if (auth == ("Bearer " + cfgApiToken)) return true;
+    sendCorsHeaders();
+    httpServer.send(401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}");
+    return false;
+}
+
+static void sendHttpJson(int code, const String& jsonStr) {
+    sendCorsHeaders();
+    httpServer.send(code, "application/json", jsonStr);
+}
+
+static void handleHttpCmdWithFixedOp(const char* fixedCmd) {
+    if (!checkHttpAuth()) return;
+    JsonDocument doc;
+    if (httpServer.hasArg("plain") && httpServer.arg("plain").length() > 0) {
+        DeserializationError err = deserializeJson(doc, httpServer.arg("plain"));
+        if (err) {
+            sendHttpJson(400, "{\"ok\":false,\"error\":\"invalid_json\"}");
+            return;
+        }
+    }
+    doc["cmd"] = fixedCmd;
+    sendHttpJson(200, processCommandDoc(doc));
+}
+
+static void initHttpServer() {
+    static const char* authHeaders[] = {"X-API-Token", "Authorization"};
+    httpServer.collectHeaders(authHeaders, 2);
+
+    httpServer.on("/", HTTP_GET, []() {
+        httpServer.send_P(200, "text/html; charset=utf-8", WEB_UI_HTML);
+    });
+    httpServer.on("/api/status", HTTP_GET, []() {
+        if (!checkHttpAuth()) return;
+        JsonDocument doc;
+        doc["cmd"] = "info";
+        sendHttpJson(200, processCommandDoc(doc));
+    });
+    httpServer.on("/api/wifi/scan", HTTP_GET, []() {
+        if (!checkHttpAuth()) return;
+        JsonDocument doc;
+        doc["cmd"] = "wifi_scan";
+        sendHttpJson(200, processCommandDoc(doc));
+    });
+    httpServer.on("/api/wifi/connect", HTTP_POST, []() { handleHttpCmdWithFixedOp("wifi_connect"); });
+    httpServer.on("/api/wifi/forget", HTTP_POST, []() { handleHttpCmdWithFixedOp("wifi_forget"); });
+    httpServer.on("/api/ble/slot", HTTP_POST, []() { handleHttpCmdWithFixedOp("set_slot"); });
+    httpServer.on("/api/ble/rename", HTTP_POST, []() { handleHttpCmdWithFixedOp("rename_slot"); });
+    httpServer.on("/api/ble/clear_bonds", HTTP_POST, []() { handleHttpCmdWithFixedOp("ble_clear_bonds"); });
+    httpServer.on("/api/hid/mouse/move", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_move"); });
+    httpServer.on("/api/hid/mouse/click", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_click"); });
+    httpServer.on("/api/hid/mouse/drag", HTTP_POST, []() { handleHttpCmdWithFixedOp("mouse_drag"); });
+    httpServer.on("/api/hid/key/text", HTTP_POST, []() { handleHttpCmdWithFixedOp("key_text"); });
+    httpServer.on("/api/hid/key/tap", HTTP_POST, []() { handleHttpCmdWithFixedOp("key_tap"); });
+    httpServer.on("/api/hid/batch", HTTP_POST, []() { handleHttpCmdWithFixedOp("hid_batch"); });
+    httpServer.on("/api/cmd", HTTP_POST, []() {
+        if (!checkHttpAuth()) return;
+        if (!httpServer.hasArg("plain")) {
+            sendHttpJson(400, "{\"ok\":false,\"error\":\"empty_body\"}");
+            return;
+        }
+        sendHttpJson(200, processCommandJsonText(httpServer.arg("plain")));
+    });
+    httpServer.onNotFound([]() {
+        if (httpServer.method() == HTTP_OPTIONS) {
+            sendCorsHeaders();
+            httpServer.send(204);
+            return;
+        }
+        sendHttpJson(404, "{\"ok\":false,\"error\":\"not_found\"}");
+    });
+    httpServer.begin();
+}
+
+void setup() {
+    pinMode(LED_BUILTIN, OUTPUT);
+    setLed(false);
+
+    esp_efuse_mac_get_default(baseEfuseMac);
+    bleRxMutex = xSemaphoreCreateMutex();
+    loadConfig();
+
+    Serial.begin(115200);
+    initBleStack();
+    startWifiOnBoot();
+    initHttpServer();
+
+    setLed(true);
+    delay(80);
+    setLed(false);
+}
+
+void loop() {
+    httpServer.handleClient();
+    serviceWifiAndMdns();
+
+    // Always-on BLE advertising watchdog
+    if (!bleConnected && (millis() - lastBleWatchdogMs > 5000)) {
+        lastBleWatchdogMs = millis();
+        if (NimBLEDevice::isInitialized() && !NimBLEDevice::getAdvertising()->isAdvertising()) {
+            NimBLEDevice::startAdvertising();
+        }
+    }
+
+    // Native USB-Serial/JTAG JSON-line command handler
+    static String serialLine;
+    while (Serial.available() > 0) {
+        char c = static_cast<char>(Serial.read());
+        if (c == '\r') continue;
+        if (c == '\n') {
+            serialLine.trim();
+            if (serialLine.length() > 0) {
+                String resp = processCommandJsonText(serialLine);
+                Serial.println(resp);
+                serialLine = "";
+            }
+        } else if (serialLine.length() < 2048) {
+            serialLine += c;
+        }
+    }
+
+    // Drain BLE GATT RX queued commands on loop() thread
+    std::vector<String> pendingBle;
+    if (xSemaphoreTake(bleRxMutex, 0) == pdTRUE) {
+        if (!bleCmdQueue.empty()) {
+            pendingBle.swap(bleCmdQueue);
+        }
+        xSemaphoreGive(bleRxMutex);
+    }
+    for (const String& cmdLine : pendingBle) {
+        String resp = processCommandJsonText(cmdLine);
+        sendBleNotifyJson(resp);
+    }
+
+    if (pendingRestart && static_cast<int32_t>(millis() - restartAtMs) >= 0) {
+        Serial.flush();
+        delay(50);
+        ESP.restart();
+    }
+
+    delay(2);
+}
