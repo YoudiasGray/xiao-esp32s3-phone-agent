@@ -595,7 +595,7 @@ def _is_complete_image(path: Path) -> bool:
 
 def find_latest_live_frame(
     live_dir: Path | str | None = None,
-    max_age_sec: float = 30.0,
+    max_age_sec: float = 300.0,
 ) -> tuple[Path | None, float | None]:
     """Return (latest_complete_frame_path, age_seconds) if within max_age_sec."""
     ldir = Path(live_dir) if live_dir is not None else default_live_dir()
@@ -630,7 +630,7 @@ def find_latest_live_frame(
 
 def capture_live_frame(
     live_dir: Path | str | None = None,
-    max_age_sec: float = 30.0,
+    max_age_sec: float = 300.0,
     auto_crop: bool = True,
     out_path: str | None = None,
     max_dim: int | None = 1280,

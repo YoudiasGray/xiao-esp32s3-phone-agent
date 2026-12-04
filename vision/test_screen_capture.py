@@ -25,6 +25,7 @@ except ImportError:
     QWidget = object  # type: ignore[assignment,misc]
     HAS_PYSIDE6 = False
 
+from vision.headless_airplay import build_uxplay_command
 from vision.screen_capture import (
     capture_live_frame,
     capture_window,
@@ -137,6 +138,31 @@ class ScreenCaptureTests(unittest.TestCase):
             res = capture_live_frame(live_dir=live_dir, max_age_sec=30.0)
             self.assertFalse(res.ok)
             self.assertIn("stale", res.error.lower())
+
+    def test_headless_airplay_uses_reconnect_safe_vs_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cmd = build_uxplay_command(
+                name="XIAO-Phone-Agent",
+                fps=4,
+                quality=90,
+                live_dir=Path(tmpdir),
+                max_files=4,
+                uxplay_path="/usr/bin/uxplay",
+                decoder="avdec_h264",
+            )
+            self.assertIn("-vsync", cmd)
+            self.assertEqual(cmd[cmd.index("-vsync") + 1], "no")
+            self.assertIn("-fps", cmd)
+            self.assertEqual(cmd[cmd.index("-fps") + 1], "4")
+            self.assertIn("-vd", cmd)
+            self.assertEqual(cmd[cmd.index("-vd") + 1], "avdec_h264")
+            self.assertNotIn("-vrtp", cmd)
+            self.assertIn("-vs", cmd)
+            vs = cmd[cmd.index("-vs") + 1]
+            self.assertNotIn("videorate", vs)
+            self.assertTrue(vs.startswith("jpegenc quality=90"))
+            self.assertIn("multifilesink location=", vs)
+            self.assertIn("max-files=4", vs)
 
 
 if __name__ == "__main__":
