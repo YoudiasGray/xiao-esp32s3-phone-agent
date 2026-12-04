@@ -11,11 +11,11 @@
 
 | 方法 | 路径 | 请求体示例 | 说明 |
 | --- | --- | --- | --- |
-| `GET` | `/api/status` | - | 查询固件名称/版本/板型、芯片温度、PSRAM、Wi-Fi/AP IP、BLE 连接、3 槽位及当前绝对坐标 |
+| `GET` | `/api/status` | - | 查询固件版本/板型、`ble_max_slots`（`15`）、`boot_button_gpio`、芯片温度、PSRAM、Wi-Fi/AP IP、BLE 连接、15 槽位列表及当前绝对坐标 |
 | `GET` | `/api/wifi/scan` | - | 扫描附近 2.4GHz Wi-Fi 热点列表 |
 | `POST` | `/api/wifi/connect` | `{"ssid":"MyWiFi","password":"***"}` | 连接并持久化 Wi-Fi 凭证 |
 | `POST` | `/api/wifi/forget` | `{}` | 清除已保存 Wi-Fi 并拉起兜底热点 `XIAO-S3-Setup` |
-| `POST` | `/api/ble/slot` | `{"slot":2,"name":"iPhone"}` | 切换 BLE 槽位（`1..3`，变更会触发重启） |
+| `POST` | `/api/ble/slot` | `{"slot":2,"name":"iPhone"}` | 切换 BLE 槽位（`1..15`，变更会触发重启） |
 | `POST` | `/api/ble/rename` | `{"slot":2,"name":"主力机"}` | 修改槽位备注名 |
 | `POST` | `/api/ble/clear_bonds` | `{}` | 清除当前槽位蓝牙配对记录 |
 | `POST` | `/api/hid/mouse/goto` | `{"x":0.5,"y":0.5}` | 绝对坐标指针定位（不点击） |
@@ -50,7 +50,7 @@
 - **Prompt**：`phone_agent_workflow(goal, platform="auto")`
 - **设备与视觉（3 个）**：
   - `device_status()`
-  - `switch_ble_slot(slot)`
+  - `switch_ble_slot(slot)`（支持 `1..15`）
   - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 返回 `[json_meta, Image]`
 - **物理蓝牙 HID 控制（7 个）**：
   - `phone_tap(x, y, button="left", count=1)`

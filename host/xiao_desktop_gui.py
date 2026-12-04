@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -327,10 +328,14 @@ class MainWindow(QMainWindow):
         mode_row.addWidget(btn_clear_bonds)
         lay.addLayout(mode_row)
 
-        slot_box = QGroupBox("多终端蓝牙槽位 (Slot 1 / 2 / 3)")
-        slot_grid = QGridLayout(slot_box)
+        slot_box = QGroupBox("多终端蓝牙槽位 (Slot 1 ~ 15)")
+        slot_box_lay = QVBoxLayout(slot_box)
+        slot_scroll = QScrollArea()
+        slot_scroll.setWidgetResizable(True)
+        slot_container = QWidget()
+        slot_grid = QGridLayout(slot_container)
         self.slot_widgets: dict[int, tuple[QLabel, QLineEdit, QPushButton]] = {}
-        for s in (1, 2, 3):
+        for s in range(1, 16):
             lbl = QLabel(f"Slot {s}: -")
             ed = QLineEdit()
             ed.setPlaceholderText("终端备注")
@@ -344,8 +349,9 @@ class MainWindow(QMainWindow):
             slot_grid.addWidget(btn_ren, row, 2)
             slot_grid.addWidget(btn_sw, row, 3)
             self.slot_widgets[s] = (lbl, ed, btn_sw)
-        lay.addWidget(slot_box)
-        lay.addStretch(1)
+        slot_scroll.setWidget(slot_container)
+        slot_box_lay.addWidget(slot_scroll)
+        lay.addWidget(slot_box, 1)
         return w
 
     def _build_tab_wifi(self) -> QWidget:

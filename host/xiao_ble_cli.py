@@ -230,11 +230,11 @@ def main(argv: list[str] | None = None) -> int:
     p_mode.add_argument("mode", choices=["ble", "usb"])
 
     p_slot = sub.add_parser("slot")
-    p_slot.add_argument("slot", type=int, choices=[1, 2, 3])
+    p_slot.add_argument("slot", type=int, choices=range(1, 16), metavar="1..15")
     p_slot.add_argument("--name", default=None)
 
     p_rslot = sub.add_parser("rename-slot")
-    p_rslot.add_argument("slot", type=int, choices=[1, 2, 3])
+    p_rslot.add_argument("slot", type=int, choices=range(1, 16), metavar="1..15")
     p_rslot.add_argument("name")
 
     sub.add_parser("clear-bonds")

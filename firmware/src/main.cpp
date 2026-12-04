@@ -20,6 +20,10 @@
 #define LED_BUILTIN 21
 #endif
 
+#ifndef BOOT_BUTTON_PIN
+#define BOOT_BUTTON_PIN 0
+#endif
+
 #ifndef FW_VERSION
 #define FW_VERSION "1.0.0"
 #endif
@@ -67,14 +71,23 @@ static const uint8_t HID_REPORT_MAP[] = {
 };
 
 // Persistent settings
+static constexpr uint8_t MAX_BLE_SLOTS = 15;
 static Preferences prefs;
-static uint8_t cfgBleSlot = 1;  // 1..3
-static String cfgSlotNames[4] = {"", "Android/Phone 1", "iPhone/Tablet 2", "PC/Other 3"};
+static uint8_t cfgBleSlot = 1;  // 1..MAX_BLE_SLOTS
+static String cfgSlotNames[MAX_BLE_SLOTS + 1];
 static String cfgWifiSsid = "";
 static String cfgWifiPass = "";
 static String cfgApiToken = "";
 
 // Runtime state
+static bool bootLastSample = false;
+static bool bootStablePressed = false;
+static uint32_t bootDebounceMs = 0;
+static uint32_t bootPressStartMs = 0;
+static bool bootLongHandled = false;
+static bool bootPendingActive = false;
+static uint8_t bootPendingSlot = 1;
+static uint32_t bootLastTapMs = 0;
 static constexpr int32_t ABS_MAX = 32767;
 static constexpr int32_t REL_TO_ABS_SCALE = 50;
 static int32_t currentAbsX = 16384;
@@ -122,12 +135,31 @@ static void setLed(bool on) {
     digitalWrite(LED_BUILTIN, on ? LOW : HIGH);
 }
 
+// Blink current slot using base-5 encoding: long blinks = slot/5, short blinks = slot%5.
+static void blinkSlotCode(uint8_t slot) {
+    uint8_t longs = slot / 5;
+    uint8_t shorts = slot % 5;
+    for (uint8_t i = 0; i < longs; ++i) {
+        setLed(true);
+        delay(260);
+        setLed(false);
+        delay(140);
+    }
+    if (longs > 0 && shorts > 0) delay(160);
+    for (uint8_t i = 0; i < shorts; ++i) {
+        setLed(true);
+        delay(80);
+        setLed(false);
+        delay(110);
+    }
+}
+
 static void formatMac(const uint8_t* mac, char* out, size_t len) {
     snprintf(out, len, "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-// Compute static random BLE address for slot 1..3.
+// Compute static random BLE address for slot 1..MAX_BLE_SLOTS.
 // NimBLE expects little-endian bytes for setOwnAddr(); MSB byte[5] must have bits [7:6] = 11.
 static void computeSlotBleAddr(uint8_t slot, uint8_t outAddrLE[6], String& outStrBE) {
     uint8_t be[6];
@@ -163,10 +195,16 @@ static const char* wifiReasonToText(uint8_t reason) {
 
 static void loadConfig() {
     prefs.begin("xiao_cfg", false);
-    cfgBleSlot = static_cast<uint8_t>(constrain(prefs.getUChar("ble_slot", 1), 1, 3));
-    cfgSlotNames[1] = prefs.getString("slot1_name", "Android/Phone 1");
-    cfgSlotNames[2] = prefs.getString("slot2_name", "iPhone/Tablet 2");
-    cfgSlotNames[3] = prefs.getString("slot3_name", "PC/Other 3");
+    cfgBleSlot = static_cast<uint8_t>(constrain(prefs.getUChar("ble_slot", 1), 1, MAX_BLE_SLOTS));
+    for (uint8_t s = 1; s <= MAX_BLE_SLOTS; ++s) {
+        String key = String("slot") + String(s) + "_name";
+        String defName;
+        if (s == 1) defName = "Android/Phone 1";
+        else if (s == 2) defName = "iPhone/Tablet 2";
+        else if (s == 3) defName = "PC/Other 3";
+        else defName = String("Device ") + String(s);
+        cfgSlotNames[s] = prefs.getString(key.c_str(), defName);
+    }
     cfgWifiSsid = prefs.getString("wifi_ssid", "");
     cfgWifiPass = prefs.getString("wifi_pass", "");
     cfgApiToken = prefs.getString("api_token", "");
@@ -584,6 +622,14 @@ static void populateBleStatus(JsonDocument& resp) {
     bool bleInit = NimBLEDevice::isInitialized();
     resp["ble_initialized"] = bleInit;
     resp["ble_slot"] = cfgBleSlot;
+    resp["ble_max_slots"] = MAX_BLE_SLOTS;
+#ifdef MYNEWT_VAL_BLE_STORE_MAX_BONDS
+    resp["ble_max_bonds"] = MYNEWT_VAL_BLE_STORE_MAX_BONDS;
+#endif
+#ifdef MYNEWT_VAL_BLE_STORE_MAX_CCCDS
+    resp["ble_max_cccds"] = MYNEWT_VAL_BLE_STORE_MAX_CCCDS;
+#endif
+    resp["boot_button_gpio"] = BOOT_BUTTON_PIN;
     resp["ble_name"] = activeBleName;
     resp["ble_advertising"] = bleInit ? NimBLEDevice::getAdvertising()->isAdvertising() : false;
     resp["ble_connected"] = bleConnected;
@@ -597,7 +643,7 @@ static void populateBleStatus(JsonDocument& resp) {
 
 static void populateSlots(JsonDocument& resp) {
     JsonArray arr = resp["slots"].to<JsonArray>();
-    for (uint8_t s = 1; s <= 3; ++s) {
+    for (uint8_t s = 1; s <= MAX_BLE_SLOTS; ++s) {
         uint8_t addrLE[6];
         String addrStr;
         computeSlotBleAddr(s, addrLE, addrStr);
@@ -1000,9 +1046,9 @@ static String processCommandDoc(const JsonDocument& req) {
         populateBleStatus(resp);
     } else if (strcmp(cmd, "set_slot") == 0) {
         int slot = req["slot"] | 0;
-        if (slot < 1 || slot > 3) {
+        if (slot < 1 || slot > MAX_BLE_SLOTS) {
             resp["ok"] = false;
-            resp["error"] = "slot must be 1..3";
+            resp["error"] = "slot must be 1..15";
         } else {
             if (req["name"].is<const char*>()) {
                 String n = req["name"] | "";
@@ -1024,9 +1070,9 @@ static String processCommandDoc(const JsonDocument& req) {
     } else if (strcmp(cmd, "rename_slot") == 0) {
         int slot = req["slot"] | 0;
         String name = req["name"] | "";
-        if (slot < 1 || slot > 3 || name.length() == 0) {
+        if (slot < 1 || slot > MAX_BLE_SLOTS || name.length() == 0) {
             resp["ok"] = false;
-            resp["error"] = "valid slot (1..3) and non-empty name required";
+            resp["error"] = "valid slot (1..15) and non-empty name required";
         } else {
             cfgSlotNames[slot] = name;
             String k = String("slot") + String(slot) + "_name";
@@ -1191,8 +1237,74 @@ static void initHttpServer() {
     httpServer.begin();
 }
 
+static void serviceBootButton() {
+    uint32_t now = millis();
+    if (now < 1500) {
+        bootLastSample = false;
+        bootStablePressed = false;
+        return;
+    }
+
+    bool sample = (digitalRead(BOOT_BUTTON_PIN) == LOW);
+    if (sample != bootLastSample) {
+        bootLastSample = sample;
+        bootDebounceMs = now;
+    }
+
+    if ((now - bootDebounceMs) >= 40 && sample != bootStablePressed) {
+        bootStablePressed = sample;
+        if (bootStablePressed) {
+            bootPressStartMs = now;
+            bootLongHandled = false;
+        } else if (!bootLongHandled) {
+            uint32_t heldMs = now - bootPressStartMs;
+            if (heldMs <= 1500) {
+                if (!bootPendingActive) {
+                    bootPendingActive = true;
+                    bootPendingSlot = cfgBleSlot;
+                }
+                bootPendingSlot = static_cast<uint8_t>((bootPendingSlot % MAX_BLE_SLOTS) + 1);
+                bootLastTapMs = now;
+                setLed(true);
+                delay(45);
+                setLed(false);
+            }
+        }
+    }
+
+    if (bootStablePressed && !bootLongHandled && (now - bootPressStartMs >= 4000)) {
+        bootLongHandled = true;
+        bootPendingActive = false;
+        if (NimBLEDevice::isInitialized()) {
+            NimBLEDevice::deleteAllBonds();
+            if (!bleConnected && !NimBLEDevice::getAdvertising()->isAdvertising()) {
+                NimBLEDevice::startAdvertising();
+            }
+        }
+        for (int i = 0; i < 5; ++i) {
+            setLed(true);
+            delay(60);
+            setLed(false);
+            delay(60);
+        }
+    }
+
+    if (!bootStablePressed && bootPendingActive && (now - bootLastTapMs >= 1200)) {
+        bootPendingActive = false;
+        if (bootPendingSlot != cfgBleSlot) {
+            cfgBleSlot = bootPendingSlot;
+            saveUCharPref("ble_slot", cfgBleSlot);
+            setLed(true);
+            delay(140);
+            setLed(false);
+            scheduleRestart();
+        }
+    }
+}
+
 void setup() {
     pinMode(LED_BUILTIN, OUTPUT);
+    pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     setLed(false);
 
     esp_efuse_mac_get_default(baseEfuseMac);
@@ -1204,14 +1316,13 @@ void setup() {
     startWifiOnBoot();
     initHttpServer();
 
-    setLed(true);
-    delay(80);
-    setLed(false);
+    blinkSlotCode(cfgBleSlot);
 }
 
 void loop() {
     httpServer.handleClient();
     serviceWifiAndMdns();
+    serviceBootButton();
 
     // Always-on BLE advertising watchdog
     if (!bleConnected && (millis() - lastBleWatchdogMs > 5000)) {

@@ -36,7 +36,7 @@ flowchart LR
 ## 2. 四大核心子系统
 
 ### 2.1 执行层（`firmware/` — “手”）
-- **3 槽位独立 BLE 身份（`Slot 1 / 2 / 3`）**：基于芯片 base eFuse MAC 为每个槽位派生独立的随机静态 BLE MAC（高位 `0xC0`）及设备名 `XIAO-HID-S1..S3`，避免多台手机抢连同一蓝牙广播。
+- **15 槽位独立 BLE 身份（`Slot 1 ~ 15`）与物理按键切换**：基于芯片 base eFuse MAC 为每个槽位派生独立的随机静态 BLE MAC（高位 `0xC0`）及设备名 `XIAO-HID-S1..S15`（NimBLE 同步调大至 `MAX_BONDS=16`、`MAX_CCCDS=64`），避免多台手机抢连同一蓝牙广播；支持板载 `BOOT (GPIO0)` 短按连切槽位与长按 4 秒清绑定。
 - **BLE 复合 HID**：
   - Report ID 1：8 字节标准 Boot Keyboard + 1 字节 LED Output，支持 `CMD/CTRL/ALT/SHIFT` 组合键与全键盘控制。
   - Report ID 2：6 字节 **绝对坐标鼠标**（`X/Y: 0..32767`、滚轮、3 按键），严格遵守 iOS `AssistiveTouch` “先移动 → 延时 → 按下/抬起” 分包时序，并用平滑步进插值实现防惯性 `swipe`，同时向下兼容相对 `mouse_move`。
