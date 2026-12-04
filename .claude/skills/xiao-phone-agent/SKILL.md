@@ -14,7 +14,7 @@ description: >-
 ## 1. 前置检查
 
 开始执行手机任务前，确认当前通道与画面状态：
-- 若已接入 **MCP Server**（`xiao-phone-agent`）：优先调用 `device_status()`。
+- 若已接入 **MCP Server**（`xiao-phone-agent`）：优先调用 `device_status()`（支持 **15 槽位 `1..15` 独立蓝牙身份**，可通过 `switch_ble_slot(1..15)` 或短按板载 **`BOOT (GPIO0)`** 物理按钮切换，长按 4 秒可清绑定）。
   - iPhone：确认蓝牙槽位已连接且手机已开启 **设置 → 辅助功能 → 触控 → 辅助触控（AssistiveTouch）**；若需要视觉确认，确认 AirPlay 投屏窗口（如 `UxPlay`）可见。
   - Android：确认 `adb` 设备在线（`state: device`）及/或对应的蓝牙槽位与投屏窗口就绪。
 

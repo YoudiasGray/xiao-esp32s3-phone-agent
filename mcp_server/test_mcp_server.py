@@ -165,7 +165,11 @@ class PlaybookAndMcpTests(unittest.TestCase):
                         self.assertIsInstance(ar_data, dict)
                         self.assertIn("ok", ar_data)
 
-                        # 4. Call device_status (verify live COM7 board if connected)
+                        # 4. Validate switch_ble_slot range guard & live device_status
+                        sw_bad = await session.call_tool("switch_ble_slot", {"slot": 16})
+                        sw_bad_data = json.loads(sw_bad.content[0].text)
+                        self.assertFalse(sw_bad_data["ok"])
+
                         ds = await session.call_tool("device_status", {})
                         ds_data = json.loads(ds.content[0].text)
                         self.assertTrue(ds_data["ok"])
@@ -174,6 +178,9 @@ class PlaybookAndMcpTests(unittest.TestCase):
                         if ds_data["hardware"].get("ok"):
                             self.assertEqual(
                                 ds_data["hardware"].get("hid_pointer_mode"), "absolute"
+                            )
+                            self.assertEqual(
+                                ds_data["hardware"].get("ble_max_slots"), 15
                             )
 
         asyncio.run(_run())

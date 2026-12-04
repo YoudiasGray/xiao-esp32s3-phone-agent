@@ -82,9 +82,9 @@ async def device_status() -> dict[str, Any]:
 
 @mcp.tool()
 async def switch_ble_slot(slot: int) -> dict[str, Any]:
-    """切换 XIAO 蓝牙 HID 槽位（1..3）；若槽位发生变化，开发板将重启约 3 秒。"""
-    if slot < 1 or slot > 3:
-        return {"ok": False, "error": "slot must be between 1 and 3"}
+    """切换 XIAO 蓝牙 HID 槽位（1..15）；若槽位发生变化，开发板将重启约 3 秒。"""
+    if slot < 1 or slot > 15:
+        return {"ok": False, "error": "slot must be between 1 and 15"}
     return await transport.arequest("set_slot", slot=slot)
 
 

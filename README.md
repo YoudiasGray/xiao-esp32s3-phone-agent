@@ -1,6 +1,6 @@
 # XIAO ESP32S3 Phone Agent (`xiao-esp32s3-phone-agent`)
 
-AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 / XIAO ESP32S3 Plus** 打造高可靠 **3 槽位 BLE 绝对坐标复合键鼠 + Wi-Fi Web 控制台 / REST API + PC 投屏/ADB 视觉感知 + 自学习 Playbook MCP Server**，让 **Antigravity / Claude Code / Codex CLI / Gemini CLI** 直接听懂自然语言操控 **iPhone（免越狱）& Android**，并在交互中越用越聪明。
+AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 / XIAO ESP32S3 Plus** 打造高可靠 **15 槽位 BLE 绝对坐标复合键鼠（带板载 `BOOT` 物理切槽） + Wi-Fi Web 控制台 / REST API + PC 投屏/ADB 视觉感知 + 自学习 Playbook MCP Server**，让 **Antigravity / Claude Code / Codex CLI / Gemini CLI** 直接听懂自然语言操控 **iPhone（免越狱）& Android**，并在交互中越用越聪明。
 
 ---
 
@@ -11,7 +11,7 @@ AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 
      - **Seeed Studio XIAO ESP32S3（8MB Flash）**：`xiao-phone-agent-<tag>-xiao-esp32s3-factory.bin`
      - **Seeed Studio XIAO ESP32S3 Plus（16MB Flash）**：`xiao-phone-agent-<tag>-xiao-esp32s3-plus-factory.bin`
 2. **ESP32-S3 BLE 绝对坐标“手”（`firmware/`）**
-   - BLE 复合 HID：Boot 键盘 + **绝对坐标指针（`0..32767` / 归一化 `0.0..1.0`）**，兼容 iOS **辅助触控（AssistiveTouch）** 分离移动与按压时序、平滑滑动防惯性、`Slot 1/2/3` 独立蓝牙 MAC、广播看门狗与 `XIAO-S3-Setup`（`192.168.144.1`）Wi-Fi 兜底控制台。
+   - BLE 复合 HID：Boot 键盘 + **绝对坐标指针（`0..32767` / 归一化 `0.0..1.0`）**，兼容 iOS **辅助触控（AssistiveTouch）** 分离移动与按压时序、平滑滑动防惯性、`Slot 1..15`（`XIAO-HID-S1`~`S15`）独立蓝牙 MAC、板载 `BOOT (GPIO0)` 物理短按切换/长按清绑定、广播看门狗与 `XIAO-S3-Setup`（`192.168.144.1`）Wi-Fi 兜底控制台。
 3. **PC 端屏幕感知“眼”（`vision/`）**
    - Android `adb exec-out screencap -p` 无损截屏 + Windows `UxPlay` / `scrcpy` / `AirServer` 等投屏窗口抓取与黑边自动裁切。
 4. **统一 MCP Server & “不懂就问 → 教一次 → 越用越聪明”（`mcp_server/` + `playbooks/`）**
@@ -44,7 +44,7 @@ AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 
 | [docs/mcp_setup.md](docs/mcp_setup.md) | Claude / Codex / Gemini 用户 | 三大客户端 MCP JSON/TOML 配置模板、环境变量与自然语言实战示例 |
 | [docs/screen_capture_setup.md](docs/screen_capture_setup.md) | PC 端投屏配置 | Windows 下 `UxPlay` / 免编译 AirPlay 接收端与 `adb` / `scrcpy` 抓帧配置 |
 | [docs/api_reference.md](docs/api_reference.md) | 开发者 / 集成方 | HTTP REST API、串口 & BLE GATT 协议、19 个 MCP 工具定义、Playbook YAML Schema 与 CLI 速查 |
-| [docs/architecture.md](docs/architecture.md) | 架构与贡献者 | 整体架构图、3 槽位蓝牙 MAC 隔离、Wi-Fi 退避状态机与记忆演化机制 |
+| [docs/architecture.md](docs/architecture.md) | 架构与贡献者 | 整体架构图、15 槽位蓝牙 MAC 隔离、板载按键、Wi-Fi 退避状态机与记忆演化机制 |
 | [docs/development.md](docs/development.md) | 贡献者 / 维护者 | PR 分支规范、双板固件编译、`VERSION`/Tag 自动发版机制与隐私自查 |
 
 ---

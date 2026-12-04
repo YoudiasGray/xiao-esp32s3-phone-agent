@@ -25,14 +25,14 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   .kv { background: #0f172a99; padding: 8px 10px; border-radius: 8px; font-size: .86rem; }
   .kv b { display: block; color: var(--muted); font-weight: 500; font-size: .76rem; margin-bottom: 2px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-  input, button { font: inherit; border-radius: 8px; border: 1px solid var(--border); padding: 8px 11px; }
-  input { background: #0f172a; color: var(--text); flex: 1; min-width: 140px; }
+  input, select, button { font: inherit; border-radius: 8px; border: 1px solid var(--border); padding: 8px 11px; }
+  input, select { background: #0f172a; color: var(--text); flex: 1; min-width: 140px; }
   button { background: #2563eb; color: #fff; border-color: #3b82f6; cursor: pointer; font-weight: 500; }
   button.sec { background: #334155; border-color: #475569; }
   button.ok { background: #16a34a; border-color: #22c55e; }
   button.danger { background: #dc2626; border-color: #ef4444; }
   button:active { transform: scale(.98); }
-  .slots { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 10px; }
+  .slots { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 10px; max-height: 360px; overflow-y: auto; padding-right: 4px; }
   .slot { border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: #0f172a77; }
   .slot.active { border-color: var(--ok); background: #22c55e14; }
   .ap-list { max-height: 200px; overflow-y: auto; display: grid; gap: 6px; margin-top: 8px; }
@@ -63,9 +63,12 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h2>2. 多终端蓝牙槽位管理 (Slot 1 / 2 / 3)</h2>
+    <h2>2. 多终端蓝牙槽位管理 (Slot 1 ~ 15)</h2>
+    <div style="font-size:.8rem;color:var(--muted);margin-bottom:6px">板载 BOOT (GPIO0) 物理按键：短按（可连按）切换下一槽位并重启，长按 4 秒清除全部蓝牙绑定。</div>
     <div class="row">
-      <button class="danger" onclick="clearBonds()">清除当前槽位蓝牙绑定</button>
+      <select id="quickSlot"></select>
+      <button class="ok" onclick="selectSlot(parseInt($('quickSlot').value, 10))">快速切换(重启)</button>
+      <button class="danger" onclick="clearBonds()">清除当前蓝牙绑定</button>
     </div>
     <div class="slots" id="slotCards"></div>
   </div>
@@ -167,6 +170,9 @@ async function refreshStatus() {
     $('statusGrid').innerHTML = kvs.map(([k, v]) => `<div class="kv"><b>${k}</b>${v}</div>`).join('');
 
     const slots = d.slots || [];
+    $('quickSlot').innerHTML = slots.map(s =>
+      `<option value="${s.slot}" ${s.active ? 'selected' : ''}>Slot ${s.slot} (${s.ble_name}) - ${s.name || ''}</option>`
+    ).join('');
     $('slotCards').innerHTML = slots.map(s => `
       <div class="slot ${s.active ? 'active' : ''}">
         <div><b>Slot ${s.slot}</b> ${s.active ? '<span class="badge ok">当前激活</span>' : ''}</div>

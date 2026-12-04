@@ -84,13 +84,15 @@ def main() -> int:
         assert cfg.get("fw_version") == expected_ver, f"fw_version mismatch: {cfg.get('fw_version')}"
         assert cfg.get("board_variant") == "xiao-esp32s3-plus", f"board_variant: {cfg.get('board_variant')}"
         assert cfg.get("ble_slot") == 1 and cfg.get("ble_name") == "XIAO-HID-S1"
+        assert cfg.get("ble_max_slots") == 15
+        assert cfg.get("ble_max_bonds") == 16 and cfg.get("ble_max_cccds") == 64
         assert cfg.get("hid_pointer_mode") == "absolute"
         assert "abs_x" in cfg and "abs_y" in cfg
         assert cfg.get("ble_advertising") is True or cfg.get("ble_connected") is True
         assert cfg.get("psram_found") is True and cfg.get("psram_size", 0) >= 8 * 1024 * 1024
         assert cfg.get("flash_size") == 16 * 1024 * 1024
         slots = cfg.get("slots", [])
-        assert len({s["ble_addr"] for s in slots}) == 3
+        assert len({s["ble_addr"] for s in slots}) == 15
 
         bad_tap = client.request("tap")
         report["checks"]["serial_bad_tap"] = bad_tap
