@@ -25,6 +25,11 @@ diagnostics/raw/
 reports/
 releases/*.apk
 
+# Local user-taught playbooks (kept private on host)
+playbooks/local/*.yaml
+playbooks/local/*.yml
+playbooks/local/*.json
+
 # OS / Logs
 .DS_Store
 Thumbs.db

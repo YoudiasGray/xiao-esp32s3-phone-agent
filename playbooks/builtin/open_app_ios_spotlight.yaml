@@ -1,0 +1,40 @@
+id: open-app-ios-spotlight
+title: 通过 Spotlight 搜索并打开 iPhone 应用
+platform: ios
+execution_mode: hybrid
+summary: 使用 Cmd+Space（或桌面下拉手势）唤醒 iOS Spotlight，输入英文/拼音应用名并回车打开，避免跨多页主屏翻找。
+triggers:
+  - 打开iPhone应用
+  - 启动app
+  - 打开微信
+  - spotlight打开应用
+  - open iphone app
+preconditions:
+  - iPhone 已配对并连接到激活的 XIAO BLE HID 槽位
+steps:
+  - action: phone_key_tap
+    args:
+      key: SPACE
+      mods:
+        - CMD
+    note: 唤醒 iOS 全局聚焦搜索（若未响应可回退 phone_swipe(0.5, 0.3, 0.5, 0.65)）
+  - action: phone_type_text
+    args:
+      text: "<AppName>"
+    note: 输入应用英文名或拼音；中文应用若需确认候选位置先截屏
+  - action: capture_screen
+    args:
+      source: auto
+    note: 确认顶部首个匹配结果是否为目标应用
+  - action: phone_key_tap
+    args:
+      key: ENTER
+    note: 打开最佳匹配结果，或用 phone_tap 点击候选图标
+pitfalls:
+  - iOS 输入法处于中文九宫格/全拼时，直接发送 ASCII 字母会进入拼音候选，尽量确认 Spotlight 首行后再按 ENTER
+source: builtin
+confidence: medium
+success_count: 0
+fail_count: 0
+last_used_at: ""
+updated_at: "2026-12-04T00:00:00+08:00"

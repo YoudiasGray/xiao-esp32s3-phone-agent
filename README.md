@@ -19,6 +19,10 @@ AI 驱动手机自动化控制硬件平台：基于 **Seeed Studio XIAO ESP32S3 
 - **PC 端屏幕感知（`vision/`）**
   - `screen_capture.py`：支持 Android ADB 直接截屏（`adb exec-out screencap -p`）与 Windows 投屏窗口抓取（`UxPlay` / `scrcpy` / `AirServer` / `LonelyScreen` 等），内置黑边自动裁切，使画面精确对齐 BLE 绝对坐标（`0.0..1.0`）。
   - 详细配置见 [docs/screen_capture_setup.md](docs/screen_capture_setup.md)。
+- **AI 统一 MCP Server & 自学习经验库（`mcp_server/` + `playbooks/`）**
+  - `python -m mcp_server.server`：面向 **Claude Code / Codex / Gemini** 提供 19 个标准 MCP 工具与工作流 Prompt（`phone_agent_workflow`），串联“手 / 眼 / ADB / Playbook 沉淀”闭环。
+  - **越用越聪明机制**：遇到未知自然语言任务时主动反馈询问方式，待用户教导或执行验证通过后通过 `playbook_learn` / `playbook_record_outcome` 自动持久化到本地 `playbooks/local/`（已在 `.gitignore` 中隐私隔离）。
+  - 行为规范见 [AGENTS.md](AGENTS.md)，三大 CLI 接入说明见 [docs/mcp_setup.md](docs/mcp_setup.md)。
 - **Android 配套配置端 App（`android-app/`）**
   - 专为无 PC 户外/充电宝场景设计：通过 BLE GATT 连接芯片完成 Wi-Fi 搜索配网、查看局域网 IP、跳转 Web 控制台、切换槽位以及触控板键鼠验证（带定制三角互联芯片图标与编译版本号展示）。
 
@@ -42,8 +46,21 @@ AI 驱动手机自动化控制硬件平台：基于 **Seeed Studio XIAO ESP32S3 
 │   ├── __init__.py
 │   ├── screen_capture.py
 │   └── test_screen_capture.py
+├── mcp_server/                # 面向 Claude / Codex / Gemini 的统一 MCP Server
+│   ├── __init__.py
+│   ├── server.py
+│   ├── playbook_store.py      # 中文/英文 Playbook 检索、沉淀与置信度反馈引擎
+│   ├── transport.py           # Serial / HTTP / BLE 多通道传输桥接
+│   ├── android_tools.py       # ADB 已安装应用、前台包名与启动工具
+│   └── test_mcp_server.py
+├── playbooks/
+│   ├── builtin/               # 公共基线 Playbook 模板
+│   └── local/                 # 用户本地沉淀的私人 Playbook（.gitignore 隔离）
 ├── docs/
+│   ├── mcp_setup.md           # Claude / Codex / Gemini MCP 接入与自学习指南
 │   └── screen_capture_setup.md # iPhone AirPlay (UxPlay) & Android 投屏抓帧配置指南
+├── AGENTS.md                  # AI 自然语言执行与不懂就问自学习行为准则
+├── requirements.txt
 ├── android-app/               # Kotlin Android 配套配置 App
 │   ├── tools/generate_icon.py
 │   └── app/
@@ -73,6 +90,12 @@ python host/test_ble_web.py
   python -m vision.screen_capture window --title UxPlay
   python -m vision.screen_capture android
   ```
+- **MCP Server（Claude / Codex / Gemini 接入）**：
+  ```powershell
+  pip install -r requirements.txt
+  python -m mcp_server.server
+  ```
+  完整接入配置见 [docs/mcp_setup.md](docs/mcp_setup.md)。
 - **Android 端**：在 `android-app/` 配置 `local.properties`（`sdk.dir=...`）后执行 `gradle assembleDebug`
 
 ---
@@ -100,7 +123,7 @@ python host/test_ble_web.py
 
 1. [x] **Track 1 — “手”执行增强**：已合入绝对坐标 BLE HID 指针（`0..32767` / 归一化 `0.0..1.0`）与 `mouse_goto` / `tap` / `long_press` / `swipe`。
 2. [x] **Track 2 — “眼”屏幕感知**：已合入 PC 端屏幕采集模块（`vision/screen_capture.py`，支持 Android ADB + Windows 投屏窗口抓取与黑边自动裁切），配置见 `docs/screen_capture_setup.md`。
-3. [ ] **MCP Server 统一接入**：封装标准 MCP 工具提供给 Claude / Codex / Gemini，实现自然语言驱动真机闭环。
+3. [x] **MCP Server 统一接入**：已合入 `mcp_server/server.py` 与自学习 `PlaybookStore` 记忆沉淀引擎，支持 Claude / Codex / Gemini 自然语言闭环控制。
 
 ---
 

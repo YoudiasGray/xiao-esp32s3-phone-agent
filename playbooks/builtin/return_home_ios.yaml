@@ -1,0 +1,31 @@
+id: return-home-ios
+title: 返回 iPhone 主屏幕
+platform: ios
+execution_mode: shortcut_hotkey
+summary: 优先发送 Cmd+H 快捷键一键回到主屏幕；若失效则使用底部上滑手势。
+triggers:
+  - 回到桌面
+  - 返回主屏幕
+  - go home iphone
+  - return to home screen
+preconditions:
+  - iPhone 已连接激活的 XIAO BLE HID 槽位
+steps:
+  - action: phone_key_tap
+    args:
+      key: h
+      mods:
+        - CMD
+    note: 发送外接键盘标准 Home 组合键 Cmd+H
+  - action: capture_screen
+    args:
+      source: auto
+    note: 若未返回主屏幕，执行 phone_swipe(0.5, 0.98, 0.5, 0.55, duration_ms=300)
+pitfalls:
+  - 在锁屏界面 Cmd+H 无效，需先点亮或上滑解锁
+source: builtin
+confidence: medium
+success_count: 0
+fail_count: 0
+last_used_at: ""
+updated_at: "2026-12-04T00:00:00+08:00"
