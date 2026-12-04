@@ -26,14 +26,15 @@
    cmake .. -G "Unix Makefiles" -DCMAKE_INSTALL_PREFIX=/ucrt64
    make -j$(nproc) && make install
    ```
-3. **推荐无弹窗后台抓帧（零桌面占用）**：
-   使用自带守护脚本静默启动 `UxPlay + GStreamer`，把滚动画面写入 `vision/.live/`，不弹出任何桌面窗口：
+3. **推荐前后台可切换无弹窗抓帧（默认纯后台，按需浏览器看前台）**：
+   使用自带守护脚本静默启动 `UxPlay + GStreamer + 本地实时监控台`，平时**完全不弹出任何桌面窗口**：
    ```powershell
-   python -m vision.headless_airplay --name XIAO-Phone-Agent
-   # 读取最新一帧（自动裁黑边）
+   python -m vision.headless_airplay --name XIAO-Phone-Agent --monitor-port 8765
+   # 平时后台自动读取最新一帧（自动裁黑边）
    python -m vision.screen_capture live
    ```
-   iPhone 下拉控制中心 → **屏幕镜像** → 选择 `XIAO-Phone-Agent` 即可。
+   - iPhone 下拉控制中心 → **屏幕镜像** → 选择 `XIAO-Phone-Agent` 即可。
+   - **需要排查或观摩时**：在浏览器打开 `http://127.0.0.1:8765/`，即可看到手机实时画面、AI 最新点击/滑动红框标注，以及每次请求的“分析决策 → 执行步骤 → 实际结果”审计明细；关闭网页标签立即退回零占用纯后台。
 
 4. （可选）带桌面预览窗口模式：
    ```powershell

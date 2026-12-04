@@ -23,6 +23,7 @@ description: >-
 1. **先查记忆与状态**
    - 调用 `playbook_search(query=用户需求, platform="ios"|"android"|"any")` 检索已沉淀经验。
    - 调用 `device_status()` 确认当前蓝牙槽位、BLE 连接、ADB 设备与投屏窗口。
+   - 调用 `session_start(request, platform, analysis, plan, playbook_id)` 开启本次请求的审计记录（所有工具操作与截图自动留痕并在 `http://127.0.0.1:8765/` 实时可视化，结束时调用 `session_finish(...)` 生成复盘报告）。
 2. **明确决策：能做才执行，不知道就反馈询问**
    - **能做**：命中高/中置信度 Playbook，或可通过 `capture_screen()` 观察界面并用现有工具推导出安全、完整的操作步骤 → 逐步执行，并在关键节点用 `capture_screen()` 验收。
    - **不知道如何做**：若未命中 Playbook 且仅凭当前屏幕与工具无法确定安全、完整的入口或用户偏好（例如不清楚 iPhone 上用户更希望浏览 App 资源库 / 储存空间，还是触发已配好的某条快捷指令热键）→ **禁止盲目乱点！** 清晰告知用户已掌握状态与缺失信息，请用户给出具体操作方式。

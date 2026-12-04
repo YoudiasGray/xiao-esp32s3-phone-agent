@@ -12,10 +12,12 @@ AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 
      - **Seeed Studio XIAO ESP32S3 Plus（16MB Flash）**：`xiao-phone-agent-<tag>-xiao-esp32s3-plus-factory.bin`
 2. **ESP32-S3 BLE 绝对坐标“手”（`firmware/`）**
    - BLE 复合 HID：Boot 键盘 + **绝对坐标指针（`0..32767` / 归一化 `0.0..1.0`）**，兼容 iOS **辅助触控（AssistiveTouch）** 分离移动与按压时序、平滑滑动防惯性、`Slot 1..15`（`XIAO-HID-S1`~`S15`）独立蓝牙 MAC、板载 `BOOT (GPIO0)` 物理短按切换/长按清绑定、广播看门狗与 `XIAO-S3-Setup`（`192.168.144.1`）Wi-Fi 兜底控制台。
-3. **PC 端屏幕感知“眼”（`vision/`）**
-   - Android `adb exec-out screencap -p` 无损截屏 + Windows `UxPlay` / `scrcpy` / `AirServer` 等投屏窗口抓取与黑边自动裁切。
-4. **统一 MCP Server & “不懂就问 → 教一次 → 越用越聪明”（`mcp_server/` + `playbooks/`）**
-   - 通过 `python -m mcp_server.server` 暴露 19 个 MCP 工具与 `phone_agent_workflow` Prompt；未命中操作方案时主动向用户反馈并询问，用户告知或执行验证后通过 `playbook_learn` 自动持久化到本地 `playbooks/local/`（隐私隔离不入库）。
+3. **PC 端屏幕感知“眼”与按需实时监控台（`vision/`）**
+   - 支持 **无弹窗后台滚动抓帧**（`headless_airplay.py`：`UxPlay + GStreamer`，零桌面占用）、Android `adb exec-out screencap -p` 与桌面窗口抓取（`screen_capture.py`，内置黑边自动裁切）。
+   - **前后台随时切换（`monitor_server.py`）**：默认静默运行在后台；需要排查时打开 `http://127.0.0.1:8765/` 即可看到手机实时画面 + AI 点击/滑动红框标注 + 每一步执行明细，关掉网页即退回后台。
+4. **统一 MCP Server、自学习 Playbook 与结构化审计日志（`mcp_server/` + `playbooks/`）**
+   - 通过 `python -m mcp_server.server` 暴露 22 个 MCP 工具与 `phone_agent_workflow` Prompt；未命中操作方案时主动向用户反馈并询问，验证后通过 `playbook_learn` 自动沉淀到 `playbooks/local/`。
+   - **全链路详细记录**：所有请求、AI 分析与计划、每一步操作参数/耗时/截图与实际结果均自动记录到私有目录 `logs/sessions/`（含 `session.json`、`events.jsonl` 与 Markdown 报告 `report.md`）。
 5. **跨端 AI Skill & Android 配套端（`.agents/` / `.claude/` / `android-app/`）**
    - 开箱支持 Antigravity、Codex CLI 与 Claude Code 自动发现 Skill，并提供 `scripts/install_skill.py` 一键安装到用户全局配置。
 
@@ -43,7 +45,7 @@ AI 驱动跨平台手机物理控制平台：基于 **Seeed Studio XIAO ESP32S3 
 | [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) / [GEMINI.md](GEMINI.md) | Codex / Claude / Gemini | 仓库根目录自动加载的行为准则入口 |
 | [docs/mcp_setup.md](docs/mcp_setup.md) | Claude / Codex / Gemini 用户 | 三大客户端 MCP JSON/TOML 配置模板、环境变量与自然语言实战示例 |
 | [docs/screen_capture_setup.md](docs/screen_capture_setup.md) | PC 端投屏配置 | Windows 下 `UxPlay` / 免编译 AirPlay 接收端与 `adb` / `scrcpy` 抓帧配置 |
-| [docs/api_reference.md](docs/api_reference.md) | 开发者 / 集成方 | HTTP REST API、串口 & BLE GATT 协议、19 个 MCP 工具定义、Playbook YAML Schema 与 CLI 速查 |
+| [docs/api_reference.md](docs/api_reference.md) | 开发者 / 集成方 | HTTP REST API、串口 & BLE GATT 协议、22 个 MCP 工具定义、监控台接口与 Playbook Schema |
 | [docs/architecture.md](docs/architecture.md) | 架构与贡献者 | 整体架构图、15 槽位蓝牙 MAC 隔离、板载按键、Wi-Fi 退避状态机与记忆演化机制 |
 | [docs/development.md](docs/development.md) | 贡献者 / 维护者 | PR 分支规范、双板固件编译、`VERSION`/Tag 自动发版机制与隐私自查 |
 

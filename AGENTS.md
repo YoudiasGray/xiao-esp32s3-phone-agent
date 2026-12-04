@@ -13,7 +13,9 @@
 2. **明确决策：可执行才执行，不知道就反馈**：
    - 若命中可靠 Playbook，或可通过 `capture_screen` 看到界面并用 `phone_tap` / `phone_swipe` / `phone_key_tap` / `android_*` 确定完整安全路径 → 按步骤执行并在关键操作后截屏校验。
    - 若**无法确定具体做法**（例如未命中 Playbook、iOS 上不清楚用户是否绑定了特定快捷指令热键、或不认识专属应用入口）→ **不要盲目试错乱点**！向用户明确反馈当前已探测到的状态与未知点，并请用户告知方式。
-3. **教一次，永久沉淀**：
+3. **全链路操作审计与按需前后台可视**：
+   - 接到任务先调用 `session_start(request, platform, analysis, plan, playbook_id)`，过程中所有工具调用与截图自动留痕至 `logs/sessions/`（`.gitignore` 隔离），收尾调用 `session_finish(...)` 生成报告；排查问题时用户可随时打开 `http://127.0.0.1:8765/` 查看实时画面、操作坐标标注与历史会话。
+4. **教一次，永久沉淀**：
    - 一旦用户告知了操作方式，或你自己探索并经真机验证跑通，调用 `playbook_learn(...)` 将该方案沉淀到 `playbooks/local/`（本地私有目录，已被 `.gitignore` 排除，不会泄露到公共仓库）。
    - 每次按 Playbook 执行任务结束，调用 `playbook_record_outcome(playbook_id, success, note, new_pitfall)` 积累成功次数与避坑经验，使系统越用越聪明。
 4. **安全护栏**：
