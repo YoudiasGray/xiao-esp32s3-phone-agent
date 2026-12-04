@@ -16,6 +16,9 @@ AI 驱动手机自动化控制硬件平台：基于 **Seeed Studio XIAO ESP32S3 
   - `xiao_desktop_gui.py` / `launch_gui.bat`：PySide6 桌面控制台（支持 BLE 无线 / 局域网 HTTP / USB 串口三通道、触控板、Wi-Fi 配网、槽位管理）。
   - `xiao_ble_cli.py`：跨蓝牙 BLE GATT & 局域网 HTTP 的命令行控制器。
   - `xiao_client.py` / `test_ble_web.py`：串口客户端与端到端自动化自检脚本。
+- **PC 端屏幕感知（`vision/`）**
+  - `screen_capture.py`：支持 Android ADB 直接截屏（`adb exec-out screencap -p`）与 Windows 投屏窗口抓取（`UxPlay` / `scrcpy` / `AirServer` / `LonelyScreen` 等），内置黑边自动裁切，使画面精确对齐 BLE 绝对坐标（`0.0..1.0`）。
+  - 详细配置见 [docs/screen_capture_setup.md](docs/screen_capture_setup.md)。
 - **Android 配套配置端 App（`android-app/`）**
   - 专为无 PC 户外/充电宝场景设计：通过 BLE GATT 连接芯片完成 Wi-Fi 搜索配网、查看局域网 IP、跳转 Web 控制台、切换槽位以及触控板键鼠验证（带定制三角互联芯片图标与编译版本号展示）。
 
@@ -35,6 +38,12 @@ AI 驱动手机自动化控制硬件平台：基于 **Seeed Studio XIAO ESP32S3 
 │   ├── xiao_client.py         # USB 串口 JSON-line 客户端
 │   ├── test_ble_web.py        # 串口 + PC 蓝牙空口端到端验证
 │   └── launch_gui.bat
+├── vision/                    # PC 端屏幕感知（ADB + AirPlay/投屏窗口抓取与黑边裁切）
+│   ├── __init__.py
+│   ├── screen_capture.py
+│   └── test_screen_capture.py
+├── docs/
+│   └── screen_capture_setup.md # iPhone AirPlay (UxPlay) & Android 投屏抓帧配置指南
 ├── android-app/               # Kotlin Android 配套配置 App
 │   ├── tools/generate_icon.py
 │   └── app/
@@ -56,8 +65,14 @@ pio run -d firmware -t upload
 python host/test_ble_web.py
 ```
 
-### 3. 启动桌面端 GUI 或 Android App
+### 3. 启动桌面端 GUI、屏幕采集或 Android App
 - **PC 桌面端**：运行 `host/launch_gui.bat`（或 `python host/xiao_desktop_gui.py`）
+- **屏幕采集（“眼”）**：
+  ```powershell
+  python -m vision.screen_capture targets
+  python -m vision.screen_capture window --title UxPlay
+  python -m vision.screen_capture android
+  ```
 - **Android 端**：在 `android-app/` 配置 `local.properties`（`sdk.dir=...`）后执行 `gradle assembleDebug`
 
 ---
@@ -84,7 +99,7 @@ python host/test_ble_web.py
 ## 研发路线（Roadmap）
 
 1. [x] **Track 1 — “手”执行增强**：已合入绝对坐标 BLE HID 指针（`0..32767` / 归一化 `0.0..1.0`）与 `mouse_goto` / `tap` / `long_press` / `swipe`。
-2. [ ] **Track 2 — “眼”屏幕感知**：集成 PC 端 `UxPlay`（iPhone AirPlay 抓帧）与 `scrcpy/adb`（Android 抓帧）。
+2. [x] **Track 2 — “眼”屏幕感知**：已合入 PC 端屏幕采集模块（`vision/screen_capture.py`，支持 Android ADB + Windows 投屏窗口抓取与黑边自动裁切），配置见 `docs/screen_capture_setup.md`。
 3. [ ] **MCP Server 统一接入**：封装标准 MCP 工具提供给 Claude / Codex / Gemini，实现自然语言驱动真机闭环。
 
 ---
