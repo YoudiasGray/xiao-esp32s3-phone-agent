@@ -23,6 +23,7 @@ from mcp_server.playbook_store import PlaybookStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
 from vision.screen_capture import (  # noqa: E402
     capture_android,
+    capture_live_frame,
     capture_window,
     list_targets,
 )
@@ -95,11 +96,18 @@ async def capture_screen(
     auto_crop: bool = True,
     max_dim: int = 1280,
 ) -> Any:
-    """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|android|window），返回元信息与图像。"""
+    """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|live|android|window），返回元信息与图像。"""
     src = (source or "auto").strip().lower()
     tgt = (target or "").strip()
 
-    if src == "android":
+    if src == "live":
+        result = await asyncio.to_thread(
+            capture_live_frame,
+            live_dir=tgt or None,
+            auto_crop=auto_crop,
+            max_dim=max_dim,
+        )
+    elif src == "android":
         result = await asyncio.to_thread(
             capture_android, serial=tgt or None, max_dim=max_dim
         )
@@ -118,6 +126,7 @@ async def capture_screen(
             if d.get("state") == "device"
         ]
         windows = targets.get("mirror_windows", [])
+        live_ready = bool(targets.get("live_frame", {}).get("available"))
 
         if tgt:
             matched_win = next(
@@ -155,7 +164,17 @@ async def capture_screen(
                         break
             prefer_android = "android" in active_slot_name.lower()
 
-            if android_online and (prefer_android or not windows):
+            if android_online and prefer_android:
+                result = await asyncio.to_thread(
+                    capture_android, serial=android_online[0]["serial"], max_dim=max_dim
+                )
+            elif live_ready:
+                result = await asyncio.to_thread(
+                    capture_live_frame,
+                    auto_crop=auto_crop,
+                    max_dim=max_dim,
+                )
+            elif android_online and not windows:
                 result = await asyncio.to_thread(
                     capture_android, serial=android_online[0]["serial"], max_dim=max_dim
                 )
@@ -173,13 +192,13 @@ async def capture_screen(
                         "ok": False,
                         "error": "no_capture_target_found",
                         "capture_targets": targets,
-                        "hint": "未检测到在线 ADB Android 设备或投屏窗口（如 UxPlay / scrcpy）。请开启投屏或连接 USB 调试后重试，配置见 docs/screen_capture_setup.md。",
+                        "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
                     },
                     ensure_ascii=False,
                 )
     else:
         return json.dumps(
-            {"ok": False, "error": f"invalid_source: {source} (expected auto|android|window)"},
+            {"ok": False, "error": f"invalid_source: {source} (expected auto|live|android|window)"},
             ensure_ascii=False,
         )
 

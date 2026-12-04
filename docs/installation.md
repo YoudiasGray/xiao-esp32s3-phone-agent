@@ -79,9 +79,13 @@ pip install -r requirements.txt
 
 ### 5.2 配置投屏抓帧（“眼”）
 
-参照 [screen_capture_setup.md](screen_capture_setup.md) 配置 Android `adb` / `scrcpy` 或 Windows iPhone AirPlay 接收端（`UxPlay` / 免编译 AirPlay 窗口），测试：
+参照 [screen_capture_setup.md](screen_capture_setup.md) 配置 Android `adb` / `scrcpy` 或 Windows 无弹窗后台 AirPlay 接收端（`python -m vision.headless_airplay` + `UxPlay` / 桌面投屏窗口），测试：
 
 ```bash
+# 推荐后台无弹窗 AirPlay 模式
+python -m vision.headless_airplay --name XIAO-Phone-Agent
+
+# 查询抓帧通道状态
 python -m vision.screen_capture targets
 ```
 

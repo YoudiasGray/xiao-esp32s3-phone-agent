@@ -565,12 +565,153 @@ def capture_window(
     )
 
 
+def default_live_dir() -> Path:
+    """Return directory holding headless live rolling AirPlay frames."""
+    env_dir = os.environ.get("XIAO_LIVE_FRAME_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return Path(__file__).resolve().parent / ".live"
+
+
+def _is_complete_image(path: Path) -> bool:
+    """Verify file is non-empty and ends with a complete JPEG/PNG EOI trailer."""
+    try:
+        size = path.stat().st_size
+        if size < 32:
+            return False
+        suffix = path.suffix.lower()
+        with path.open("rb") as fh:
+            head = fh.read(8)
+            fh.seek(max(0, size - 16))
+            tail = fh.read(16)
+        if suffix in {".jpg", ".jpeg"}:
+            return head.startswith(b"\xff\xd8") and tail.endswith(b"\xff\xd9")
+        if suffix == ".png":
+            return head.startswith(PNG_MAGIC) and b"IEND\xaeB`\x82" in tail
+        return False
+    except OSError:
+        return False
+
+
+def find_latest_live_frame(
+    live_dir: Path | str | None = None,
+    max_age_sec: float = 30.0,
+) -> tuple[Path | None, float | None]:
+    """Return (latest_complete_frame_path, age_seconds) if within max_age_sec."""
+    ldir = Path(live_dir) if live_dir is not None else default_live_dir()
+    if not ldir.is_dir():
+        return None, None
+
+    candidates: list[tuple[float, Path]] = []
+    for p in ldir.iterdir():
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+            try:
+                candidates.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+
+    if not candidates:
+        return None, None
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    now = time.time()
+    latest_age: float | None = None
+    for mtime, path in candidates:
+        if not _is_complete_image(path):
+            continue
+        age = max(0.0, round(now - mtime, 3))
+        if latest_age is None:
+            latest_age = age
+        if age <= max_age_sec:
+            return path, age
+        return None, age
+    return None, latest_age
+
+
+def capture_live_frame(
+    live_dir: Path | str | None = None,
+    max_age_sec: float = 30.0,
+    auto_crop: bool = True,
+    out_path: str | None = None,
+    max_dim: int | None = 1280,
+) -> CaptureResult:
+    """Load the latest complete headless live frame with optional border auto-crop."""
+    start = time.perf_counter()
+    ldir = Path(live_dir) if live_dir is not None else default_live_dir()
+    frame_path, age_sec = find_latest_live_frame(live_dir=ldir, max_age_sec=max_age_sec)
+    if frame_path is None:
+        detail = (
+            f"Latest live frame is stale (age={age_sec}s > {max_age_sec}s)"
+            if age_sec is not None
+            else f"No live frames found in {ldir}. Start `python -m vision.headless_airplay` and mirror iPhone."
+        )
+        return CaptureResult(
+            ok=False,
+            source="live_frame",
+            target=str(ldir),
+            path="",
+            width=0,
+            height=0,
+            raw_width=0,
+            raw_height=0,
+            crop_box=[0, 0, 0, 0],
+            elapsed_ms=_elapsed_ms(start),
+            error=detail,
+        )
+
+    try:
+        with Image.open(frame_path) as opened:
+            opened.load()
+            img = opened.copy()
+        raw_w, raw_h = img.size
+        if auto_crop:
+            img, crop_box = crop_black_borders(img)
+        else:
+            crop_box = [0, 0, raw_w, raw_h]
+        saved_img, saved_path = _downscale_and_save(img, out_path, "live", max_dim)
+    except Exception as exc:
+        return CaptureResult(
+            ok=False,
+            source="live_frame",
+            target=str(frame_path),
+            path="",
+            width=0,
+            height=0,
+            raw_width=0,
+            raw_height=0,
+            crop_box=[0, 0, 0, 0],
+            elapsed_ms=_elapsed_ms(start),
+            error=f"failed to load live frame: {exc}",
+        )
+
+    return CaptureResult(
+        ok=True,
+        source="live_frame",
+        target=str(frame_path.resolve()),
+        path=str(saved_path.resolve()),
+        width=saved_img.width,
+        height=saved_img.height,
+        raw_width=raw_w,
+        raw_height=raw_h,
+        crop_box=crop_box,
+        elapsed_ms=_elapsed_ms(start),
+    )
+
+
 def list_targets(include_all_windows: bool = False) -> dict[str, Any]:
-    """Discover available capture tools, Android devices, and mirror windows."""
+    """Discover available capture tools, live headless frames, Android devices, and mirror windows."""
+    ldir = default_live_dir()
+    frame_path, age_sec = find_latest_live_frame(live_dir=ldir)
     return {
         "adb_path": find_adb(),
         "scrcpy_path": find_scrcpy(),
         "uxplay_path": find_uxplay(),
+        "live_frame": {
+            "dir": str(ldir),
+            "available": frame_path is not None,
+            "latest_file": str(frame_path) if frame_path is not None else "",
+            "age_sec": age_sec,
+        },
         "android_devices": list_android_devices(),
         "mirror_windows": list_mirror_windows(include_all=include_all_windows),
     }
@@ -607,6 +748,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_window.add_argument(
         "--max-dim", type=int, default=1280, help="Max width/height (<=0 disables)."
     )
+
+    p_live = sub.add_parser("live", help="Capture latest frame from headless AirPlay receiver.")
+    p_live.add_argument("--live-dir", default=None, help="Directory holding rolling live frames.")
+    p_live.add_argument("--max-age", type=float, default=30.0, help="Max allowed frame age in seconds.")
+    p_live.add_argument("--no-crop", action="store_true", help="Disable black border auto-crop.")
+    p_live.add_argument("--out", default=None, help="Output PNG file path.")
+    p_live.add_argument(
+        "--max-dim", type=int, default=1280, help="Max width/height (<=0 disables)."
+    )
     return parser
 
 
@@ -633,6 +783,18 @@ def main(argv: list[str] | None = None) -> int:
         result = capture_window(
             title_pattern=args.title,
             hwnd=args.hwnd,
+            auto_crop=not args.no_crop,
+            out_path=args.out,
+            max_dim=max_dim,
+        )
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        return 0 if result.ok else 1
+
+    if args.command == "live":
+        max_dim = args.max_dim if args.max_dim > 0 else None
+        result = capture_live_frame(
+            live_dir=args.live_dir,
+            max_age_sec=args.max_age,
             auto_crop=not args.no_crop,
             out_path=args.out,
             max_dim=max_dim,

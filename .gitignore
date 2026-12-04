@@ -24,6 +24,7 @@ android-app/.idea/
 diagnostics/raw/
 reports/
 releases/*.apk
+vision/.live/
 
 # Local user-taught playbooks (kept private on host)
 playbooks/local/*.yaml

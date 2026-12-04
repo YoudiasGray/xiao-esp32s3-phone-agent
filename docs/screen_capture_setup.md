@@ -26,14 +26,19 @@
    cmake .. -G "Unix Makefiles" -DCMAKE_INSTALL_PREFIX=/ucrt64
    make -j$(nproc) && make install
    ```
-3. 启动 UxPlay（确保 Windows 与 iPhone 处于同一局域网，且防火墙放行 mDNS/AirPlay 端口）：
+3. **推荐无弹窗后台抓帧（零桌面占用）**：
+   使用自带守护脚本静默启动 `UxPlay + GStreamer`，把滚动画面写入 `vision/.live/`，不弹出任何桌面窗口：
+   ```powershell
+   python -m vision.headless_airplay --name XIAO-Phone-Agent
+   # 读取最新一帧（自动裁黑边）
+   python -m vision.screen_capture live
+   ```
+   iPhone 下拉控制中心 → **屏幕镜像** → 选择 `XIAO-Phone-Agent` 即可。
+
+4. （可选）带桌面预览窗口模式：
    ```powershell
    # 指定 Direct3D11 视频输出，开启低延迟镜像
    uxplay -vs d3d11videosink -n XIAO-AirPlay
-   ```
-   iPhone 下拉控制中心 -> **屏幕镜像** -> 选择 `XIAO-AirPlay`。
-4. 抓帧验证：
-   ```powershell
    python -m vision.screen_capture window --title UxPlay
    ```
 
