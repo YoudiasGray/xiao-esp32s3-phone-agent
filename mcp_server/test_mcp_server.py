@@ -42,6 +42,8 @@ EXPECTED_TOOLS = {
     "phone_spotlight_run",
     "phone_check_connection",
     "phone_keep_awake",
+    "phone_clipboard_set",
+    "phone_clipboard_get",
     "platform_settings_get",
     "platform_settings_update",
     "android_list_apps",

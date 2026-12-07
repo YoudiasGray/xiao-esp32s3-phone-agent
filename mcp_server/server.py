@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from mcp_server import android_tools  # noqa: E402
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
+from mcp_server.clipboard_store import ClipboardStore  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
 from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
@@ -78,6 +79,7 @@ transport = XiaoTransport()
 store = PlaybookStore()
 audit = AuditLogger()
 settings_store = PlatformSettingsStore()
+clipboard_store = ClipboardStore()
 
 
 def _record(
@@ -952,6 +954,68 @@ async def platform_settings_update(
         "platform_settings_update",
         {"patch": patch or {}, "reset": reset, "apply_to_device": apply_to_device},
         res,
+        t0,
+    )
+    return res
+
+
+@mcp.tool()
+async def phone_clipboard_set(content: str, slot: int = 1) -> dict[str, Any]:
+    """将大段中文/代码/链接写入平台共享文本剪贴板指定槽位（1..10），方便手机端在 /clipboard 页面一键复制。"""
+    t0 = time.perf_counter()
+    try:
+        updated = await asyncio.to_thread(clipboard_store.set_slot, int(slot), content)
+        res = {
+            "ok": True,
+            "slot": updated["id"],
+            "length": len(updated["content"]),
+            "truncated": bool(updated.get("truncated", False)),
+            "updated_at": updated["updated_at"],
+            "path": str(clipboard_store.path),
+        }
+    except ValueError as exc:
+        res = {"ok": False, "error": str(exc)}
+    await asyncio.to_thread(
+        _record,
+        "phone_clipboard_set",
+        {"slot": slot, "length": len(content or "")},
+        res,
+        t0,
+    )
+    return res
+
+
+@mcp.tool()
+async def phone_clipboard_get(slot: int = 0) -> dict[str, Any]:
+    """读取共享文本剪贴板指定槽位（1..10）；slot=0 时返回全部 10 个槽位摘要与内容。"""
+    t0 = time.perf_counter()
+    try:
+        sid = int(slot)
+        if sid == 0:
+            slots = await asyncio.to_thread(clipboard_store.list_slots)
+            res = {
+                "ok": True,
+                "non_empty_count": sum(1 for item in slots if item.get("content")),
+                "slots": slots,
+                "path": str(clipboard_store.path),
+            }
+        else:
+            item = await asyncio.to_thread(clipboard_store.get_slot, sid)
+            res = {
+                "ok": True,
+                "slot": item["id"],
+                "content": item["content"],
+                "length": len(item["content"]),
+                "updated_at": item["updated_at"],
+                "path": str(clipboard_store.path),
+            }
+    except ValueError as exc:
+        res = {"ok": False, "error": str(exc)}
+    await asyncio.to_thread(
+        _record,
+        "phone_clipboard_get",
+        {"slot": slot},
+        {"ok": res.get("ok"), "error": res.get("error")},
         t0,
     )
     return res

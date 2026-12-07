@@ -22,6 +22,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
+from mcp_server.clipboard_store import (  # noqa: E402
+    MAX_CLIPBOARD_SLOTS,
+    MAX_CLIPBOARD_TEXT_LEN,
+    ClipboardStore,
+)
 from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from vision.recovery_guard import (  # noqa: E402
     InterventionStore,
@@ -182,6 +187,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     <h1>XIAO Phone Agent — 实时监控 & 审计排查台</h1>
     <nav class="nav">
       <a href="/" class="active">实时监控与审计</a>
+      <a href="/clipboard">共享剪贴板</a>
       <a href="/settings">平台设置</a>
     </nav>
   </div>
@@ -865,6 +871,7 @@ SETTINGS_HTML = r"""<!DOCTYPE html>
       <h1>XIAO Phone Agent — 平台设置</h1>
       <nav class="nav">
         <a href="/">实时监控与审计</a>
+        <a href="/clipboard">共享剪贴板</a>
         <a href="/settings" class="active">平台设置</a>
       </nav>
     </div>
@@ -1208,6 +1215,279 @@ loadSettings();
 </html>
 """
 
+CLIPBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XIAO Phone Agent — 共享文本剪贴板</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111827; --border: #1e293b; --text: #f8fafc;
+    --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); font-family: system-ui,-apple-system,sans-serif; }
+  .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 14px; }
+  .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .header h1 { margin: 0; font-size: 1.15rem; color: var(--accent); }
+  .nav { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .nav a { text-decoration: none; font-size: .82rem; padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); background: #0f172a; }
+  .nav a.active { color: var(--text); border-color: var(--accent); background: #0ea5e922; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .pill { font-size: .78rem; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #16a34a66; }
+  .pill.warn { color: var(--warn); border-color: #f59e0b66; }
+  .pill.err { color: var(--err); border-color: #dc262666; }
+  button { background: #1d4ed8; color: #fff; border: 1px solid #3b82f6; border-radius: 8px; padding: 7px 13px; cursor: pointer; font: inherit; font-size: .85rem; }
+  button.ok { background: #15803d; border-color: #22c55e; font-weight: 600; }
+  button.sec { background: #1e293b; border-color: #334155; }
+  button.danger { background: #991b1b; border-color: #dc2626; }
+  .tip { padding: 10px 12px; border-radius: 10px; background: #0f172a; border: 1px solid var(--border); font-size: .82rem; color: var(--muted); line-height: 1.55; }
+  .slots { display: grid; gap: 10px; }
+  .slot-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: grid; gap: 8px; }
+  .slot-card.dirty { border-color: #f59e0b; }
+  .slot-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .slot-title { font-weight: 600; font-size: .92rem; color: var(--accent); }
+  .slot-meta { font-size: .75rem; color: var(--muted); }
+  .slot-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .slot-btns button { padding: 6px 12px; font-size: .82rem; }
+  textarea { width: 100%; min-height: 82px; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #020617; color: var(--text); font: inherit; font-size: .9rem; line-height: 1.45; resize: vertical; }
+  textarea:focus { outline: none; border-color: var(--accent); }
+  @media (max-width: 600px) {
+    body { padding: 10px; }
+    .slot-btns { width: 100%; }
+    .slot-btns button { flex: 1; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <h1>XIAO Phone Agent — 共享文本剪贴板</h1>
+      <nav class="nav">
+        <a href="/">实时监控与审计</a>
+        <a href="/clipboard" class="active">共享剪贴板</a>
+        <a href="/settings">平台设置</a>
+      </nav>
+    </div>
+    <span id="clipStatus" class="pill">就绪</span>
+  </div>
+
+  <div class="tip">
+    在 PC 浏览器、AI 工具（<code>phone_clipboard_set</code>）或接口写入大段中文/代码/网址到任意槽位后，手机端访问本页直接点击对应槽位绿色 <b>「复制」</b> 按钮即可送入 iPhone 系统剪贴板；也支持只读直取接口 <code>GET /api/slots/1/raw</code>。
+  </div>
+
+  <div class="toolbar">
+    <button class="sec" onclick="loadSlots(true)">立即刷新</button>
+    <button id="autoBtn" class="sec" onclick="toggleAutoRefresh()">自动刷新：开 (3s)</button>
+    <button onclick="saveAllSlots()">一键保存全部</button>
+    <button class="danger" onclick="clearAllSlots()">一键清空</button>
+  </div>
+
+  <div id="slotList" class="slots"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const MAX_SLOTS = 10;
+let autoRefresh = true;
+let autoTimer = null;
+const dirtySet = new Set();
+
+function setClipStatus(msg, cls) {
+  const el = $('clipStatus');
+  el.textContent = msg;
+  el.className = 'pill ' + (cls || '');
+}
+
+async function copyTextCompat(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-1000px';
+  ta.style.left = '-1000px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try {
+    ta.setSelectionRange(0, text.length);
+  } catch (_) {}
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  if (!ok) throw new Error('浏览器未允许复制，请长按输入框全选复制');
+}
+
+function buildRows() {
+  const list = $('slotList');
+  list.innerHTML = '';
+  for (let i = 1; i <= MAX_SLOTS; i++) {
+    const card = document.createElement('div');
+    card.className = 'slot-card';
+    card.id = 'card_' + i;
+    card.innerHTML = `
+      <div class="slot-head">
+        <div>
+          <span class="slot-title">槽位 ${i}</span>
+          <span id="meta_${i}" class="slot-meta"> · 0 字</span>
+        </div>
+        <div class="slot-btns">
+          <button class="ok" onclick="copySlot(${i})">复制</button>
+          <button onclick="saveSlot(${i})">保存</button>
+          <button class="danger" onclick="clearSlot(${i})">清空</button>
+        </div>
+      </div>
+      <textarea id="ta_${i}" placeholder="槽位 ${i}（支持大段中文、多行文本、代码块、链接…）"></textarea>
+    `;
+    const ta = card.querySelector('textarea');
+    ta.addEventListener('input', () => {
+      dirtySet.add(i);
+      card.classList.add('dirty');
+      updateMeta(i, ta.value.length, null);
+    });
+    list.appendChild(card);
+  }
+}
+
+function updateMeta(id, len, updatedAt) {
+  const el = $('meta_' + id);
+  if (!el) return;
+  const ts = updatedAt ? (' · ' + updatedAt.replace('T', ' ').slice(0, 19)) : '';
+  el.textContent = ` · ${len} 字${ts}`;
+}
+
+async function loadSlots(force = false) {
+  try {
+    const r = await fetch('/api/slots');
+    if (!r.ok) {
+      setClipStatus('读取失败：HTTP ' + r.status, 'err');
+      return;
+    }
+    const d = await r.json();
+    const slots = d.slots || [];
+    for (const s of slots) {
+      const id = s.id;
+      const ta = $('ta_' + id);
+      if (!ta) continue;
+      const isFocused = document.activeElement === ta;
+      if (force || (!dirtySet.has(id) && !isFocused)) {
+        ta.value = s.content || '';
+        dirtySet.delete(id);
+        $('card_' + id).classList.remove('dirty');
+        updateMeta(id, ta.value.length, s.updated_at);
+      }
+    }
+    setClipStatus('已同步 (' + new Date().toTimeString().slice(0, 8) + ')', 'ok');
+  } catch (e) {
+    setClipStatus('网络错误：' + e, 'err');
+  }
+}
+
+async function copySlot(id) {
+  const ta = $('ta_' + id);
+  const text = ta ? ta.value : '';
+  if (!text) {
+    setClipStatus(`槽位 ${id} 为空`, 'warn');
+    return;
+  }
+  try {
+    await copyTextCompat(text);
+    setClipStatus(`已复制槽位 ${id}（${text.length} 字）`, 'ok');
+  } catch (e) {
+    setClipStatus('复制失败：' + e.message, 'err');
+  }
+}
+
+async function saveSlot(id) {
+  const ta = $('ta_' + id);
+  const content = ta ? ta.value : '';
+  const r = await fetch('/api/slots/' + id, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) {
+    setClipStatus('保存失败：' + (d.error || r.status), 'err');
+    return;
+  }
+  dirtySet.delete(id);
+  $('card_' + id).classList.remove('dirty');
+  updateMeta(id, (d.slot.content || '').length, d.slot.updated_at);
+  setClipStatus(`已保存槽位 ${id}`, 'ok');
+}
+
+async function clearSlot(id) {
+  const r = await fetch('/api/slots/' + id, { method: 'DELETE' });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) {
+    setClipStatus('清空失败：' + (d.error || r.status), 'err');
+    return;
+  }
+  dirtySet.delete(id);
+  $('card_' + id).classList.remove('dirty');
+  $('ta_' + id).value = '';
+  updateMeta(id, 0, d.slot && d.slot.updated_at);
+  setClipStatus(`已清空槽位 ${id}`, 'ok');
+}
+
+async function saveAllSlots() {
+  const slots = [];
+  for (let i = 1; i <= MAX_SLOTS; i++) {
+    slots.push($('ta_' + i).value);
+  }
+  const r = await fetch('/api/slots', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slots }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) {
+    setClipStatus('批量保存失败：' + (d.error || r.status), 'err');
+    return;
+  }
+  dirtySet.clear();
+  for (let i = 1; i <= MAX_SLOTS; i++) {
+    $('card_' + i).classList.remove('dirty');
+  }
+  await loadSlots(true);
+  setClipStatus('全部槽位已保存', 'ok');
+}
+
+async function clearAllSlots() {
+  const r = await fetch('/api/slots', { method: 'DELETE' });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) {
+    setClipStatus('清空失败：' + (d.error || r.status), 'err');
+    return;
+  }
+  dirtySet.clear();
+  await loadSlots(true);
+  setClipStatus('已清空全部槽位', 'ok');
+}
+
+function toggleAutoRefresh() {
+  autoRefresh = !autoRefresh;
+  $('autoBtn').textContent = autoRefresh ? '自动刷新：开 (3s)' : '自动刷新：关';
+}
+
+buildRows();
+loadSlots(true);
+autoTimer = setInterval(() => {
+  if (autoRefresh) loadSlots(false);
+}, 3000);
+</script>
+</body>
+</html>
+"""
+
 
 def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
     """Best-effort sync of keep_awake and hid defaults to XIAO hardware via XiaoTransport."""
@@ -1480,6 +1760,7 @@ class _MonitorState:
         bind_host: str = "127.0.0.1",
         lan_enabled: bool | None = None,
         settings_path: Path | str | None = None,
+        clipboard_path: Path | str | None = None,
         apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         health_provider: Callable[[], dict[str, Any]] | None = None,
         reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1497,6 +1778,14 @@ class _MonitorState:
         ):
             resolved_settings = Path(log_dir) / "platform_settings.json"
         self.settings_store = PlatformSettingsStore(settings_path=resolved_settings)
+        resolved_clipboard = clipboard_path
+        if (
+            resolved_clipboard is None
+            and log_dir is not None
+            and not os.environ.get("XIAO_CLIPBOARD_PATH", "").strip()
+        ):
+            resolved_clipboard = Path(log_dir) / "clipboard_slots.json"
+        self.clipboard_store = ClipboardStore(clipboard_path=resolved_clipboard)
         self.apply_device_fn = apply_device_fn
         self.health_provider = health_provider
         self.reconnect_fn = reconnect_fn
@@ -1645,11 +1934,11 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
             return False, False, bool(query_token)
 
-        def _read_json_body(self) -> dict[str, Any] | None:
+        def _read_json_body(self, max_bytes: int = 32768) -> dict[str, Any] | None:
             raw_len = int(self.headers.get("Content-Length") or "0")
             if raw_len <= 0:
                 return {}
-            if raw_len > 32768:
+            if raw_len > max_bytes:
                 self._send_json(413, {"ok": False, "error": "payload_too_large"})
                 return None
             try:
@@ -1658,6 +1947,87 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
             except Exception:
                 self._send_json(400, {"ok": False, "error": "invalid_json"})
                 return None
+
+        @staticmethod
+        def _parse_slot_route(path: str) -> tuple[str, int | None, bool]:
+            """Parse /api/slots, /api/slots/<id>, or /api/slots/<id>/raw."""
+            if path == "/api/slots":
+                return ("collection", None, False)
+            if not path.startswith("/api/slots/"):
+                return ("none", None, False)
+            parts = [p for p in path[len("/api/slots/") :].split("/") if p]
+            if len(parts) == 1:
+                try:
+                    return ("item", int(parts[0]), False)
+                except ValueError:
+                    return ("bad_id", None, False)
+            if len(parts) == 2 and parts[1] == "raw":
+                try:
+                    return ("item", int(parts[0]), True)
+                except ValueError:
+                    return ("bad_id", None, True)
+            return ("none", None, False)
+
+        def _check_write_access(
+            self, parsed: Any, *, allow_lan: bool
+        ) -> tuple[bool, bool, list[tuple[str, str]]]:
+            client_ip = self.client_address[0] if self.client_address else ""
+            is_local = is_loopback_address(client_ip)
+            if not is_local and not allow_lan:
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "localhost_only",
+                        "message": "仅允许本机修改监控台开关或平台设置",
+                    },
+                )
+                return False, is_local, []
+            if allow_lan:
+                if not is_local and not state.is_lan_enabled():
+                    self._send_json(403, {"ok": False, "error": "lan_access_disabled"})
+                    return False, is_local, []
+                authorized, _, _ = self._authorize(parsed)
+                if not authorized:
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return False, is_local, []
+            return True, is_local, []
+
+        def _handle_slots_write(self, method: str, path: str, body: dict[str, Any]) -> None:
+            kind, slot_id, is_raw = self._parse_slot_route(path)
+            if is_raw or kind == "none":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            if kind == "bad_id":
+                self._send_json(400, {"ok": False, "error": "invalid_slot_id"})
+                return
+            if method == "DELETE":
+                try:
+                    if kind == "collection":
+                        slots = state.clipboard_store.clear_all()
+                        self._send_json(200, {"ok": True, "slots": slots, "texts": [s["content"] for s in slots]})
+                    else:
+                        slot = state.clipboard_store.clear_slot(slot_id or 0)
+                        self._send_json(200, {"ok": True, "slot": slot})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            try:
+                if kind == "collection":
+                    raw_slots = body.get("slots")
+                    if not isinstance(raw_slots, list):
+                        self._send_json(400, {"ok": False, "error": "invalid_slots_payload"})
+                        return
+                    slots = state.clipboard_store.set_all(raw_slots)
+                    self._send_json(200, {"ok": True, "slots": slots, "texts": [s["content"] for s in slots]})
+                else:
+                    content = body.get("content")
+                    if content is None and "text" in body:
+                        content = body.get("text")
+                    slot = state.clipboard_store.set_slot(slot_id or 0, "" if content is None else str(content))
+                    self._send_json(200, {"ok": True, "slot": slot})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
 
         @staticmethod
         def _monitor_info(is_local: bool) -> dict[str, Any]:
@@ -1673,7 +2043,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
             path = parsed.path
             client_ip = self.client_address[0] if self.client_address else ""
             is_local = is_loopback_address(client_ip)
-            html_paths = ("/", "/index.html", "/settings")
+            html_paths = ("/", "/index.html", "/settings", "/clipboard")
 
             if not is_local and not state.is_lan_enabled():
                 if path in html_paths:
@@ -1708,7 +2078,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 cookie_val = f"{TOKEN_COOKIE_NAME}={state.token}; HttpOnly; SameSite=Lax; Path=/"
                 cookie_headers.append(("Set-Cookie", cookie_val))
                 if path in html_paths:
-                    target_loc = "/settings" if path == "/settings" else "/"
+                    target_loc = path if path in ("/settings", "/clipboard") else "/"
                     self.send_response(302)
                     self.send_header("Location", target_loc)
                     self.send_header("Set-Cookie", cookie_val)
@@ -1734,6 +2104,51 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     extra_headers=cookie_headers,
                 )
                 return
+
+            if path == "/clipboard":
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    CLIPBOARD_HTML.encode("utf-8"),
+                    extra_headers=cookie_headers,
+                )
+                return
+
+            slot_kind, slot_id, slot_raw = self._parse_slot_route(path)
+            if slot_kind != "none":
+                if slot_kind == "bad_id":
+                    self._send_json(400, {"ok": False, "error": "invalid_slot_id"}, extra_headers=cookie_headers)
+                    return
+                if slot_kind == "collection" and not slot_raw:
+                    slots = state.clipboard_store.list_slots()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "max_slots": MAX_CLIPBOARD_SLOTS,
+                            "max_text_length": MAX_CLIPBOARD_TEXT_LEN,
+                            "slots": slots,
+                            "texts": [s["content"] for s in slots],
+                        },
+                        extra_headers=cookie_headers,
+                    )
+                    return
+                if slot_kind == "item":
+                    try:
+                        slot = state.clipboard_store.get_slot(slot_id or 0)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)}, extra_headers=cookie_headers)
+                        return
+                    if slot_raw:
+                        self._send_bytes(
+                            200,
+                            "text/plain; charset=utf-8",
+                            str(slot["content"]).encode("utf-8"),
+                            extra_headers=cookie_headers,
+                        )
+                        return
+                    self._send_json(200, {"ok": True, "slot": slot}, extra_headers=cookie_headers)
+                    return
 
             if path == "/api/settings":
                 self._send_json(
@@ -1840,7 +2255,9 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
-            if path not in (
+            slot_kind, _, slot_raw = self._parse_slot_route(path)
+            is_slot_write = slot_kind in ("collection", "item") and not slot_raw
+            if not is_slot_write and path not in (
                 "/api/lan_access",
                 "/api/settings",
                 "/api/keep_awake",
@@ -1852,29 +2269,17 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
 
-            client_ip = self.client_address[0] if self.client_address else ""
-            is_local = is_loopback_address(client_ip)
-            if path in ("/api/intervention/decision", "/api/reconnect_airplay"):
-                if not is_local and not state.is_lan_enabled():
-                    self._send_json(403, {"ok": False, "error": "lan_access_disabled"})
-                    return
-                authorized, _, _ = self._authorize(parsed)
-                if not authorized:
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
-                    return
-            elif not is_local:
-                self._send_json(
-                    403,
-                    {
-                        "ok": False,
-                        "error": "localhost_only",
-                        "message": "仅允许本机修改监控台开关或平台设置",
-                    },
-                )
+            allow_lan = is_slot_write or path in ("/api/intervention/decision", "/api/reconnect_airplay")
+            ok_access, _, _ = self._check_write_access(parsed, allow_lan=allow_lan)
+            if not ok_access:
                 return
 
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=262144 if is_slot_write else 32768)
             if body is None:
+                return
+
+            if is_slot_write:
+                self._handle_slots_write("POST", path, body)
                 return
 
             if path == "/api/intervention/decision":
@@ -1979,6 +2384,33 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, resp_payload)
                 return
 
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            slot_kind, _, slot_raw = self._parse_slot_route(path)
+            if slot_kind == "none" or slot_raw:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            ok_access, _, _ = self._check_write_access(parsed, allow_lan=True)
+            if not ok_access:
+                return
+            body = self._read_json_body(max_bytes=262144)
+            if body is None:
+                return
+            self._handle_slots_write("PUT", path, body)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            slot_kind, _, slot_raw = self._parse_slot_route(path)
+            if slot_kind == "none" or slot_raw:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            ok_access, _, _ = self._check_write_access(parsed, allow_lan=True)
+            if not ok_access:
+                return
+            self._handle_slots_write("DELETE", path, {})
+
     return MonitorHandler
 
 
@@ -1990,6 +2422,7 @@ def start_monitor_thread(
     token: str | None = None,
     lan_enabled: bool | None = None,
     settings_path: Path | str | None = None,
+    clipboard_path: Path | str | None = None,
     apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     health_provider: Callable[[], dict[str, Any]] | None = None,
     reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -2006,6 +2439,7 @@ def start_monitor_thread(
         bind_host=host,
         lan_enabled=lan_enabled,
         settings_path=settings_path,
+        clipboard_path=clipboard_path,
         apply_device_fn=apply_device_fn,
         health_provider=health_provider,
         reconnect_fn=reconnect_fn,
