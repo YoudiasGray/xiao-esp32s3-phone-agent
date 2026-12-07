@@ -12,7 +12,7 @@ import sys
 import time
 
 from vision.screen_capture import default_live_dir, find_uxplay
-from vision.monitor_server import start_monitor_thread
+from vision.monitor_server import is_loopback_address, start_monitor_thread
 
 
 def find_gst_launch() -> str | None:
@@ -108,6 +108,9 @@ def run_headless_airplay(
     max_files: int = 4,
     decoder: str = "avdec_h264",
     monitor_port: int = 8765,
+    monitor_host: str = "127.0.0.1",
+    monitor_token: str | None = None,
+    monitor_lan_enabled: bool | None = None,
 ) -> int:
     """Run single-process reconnect-safe UxPlay (-vs) headlessly until interrupted."""
     del rtp_port  # Kept in signature for CLI/API compatibility; no UDP relay needed.
@@ -161,8 +164,17 @@ def run_headless_airplay(
 
     try:
         if monitor_port > 0:
+            resolved_token = (
+                monitor_token
+                if monitor_token is not None
+                else os.environ.get("XIAO_MONITOR_TOKEN", "")
+            ).strip()
             monitor_srv = start_monitor_thread(
-                host="127.0.0.1", port=monitor_port, live_dir=target_dir
+                host=monitor_host,
+                port=monitor_port,
+                live_dir=target_dir,
+                token=resolved_token,
+                lan_enabled=monitor_lan_enabled,
             )
             bound_port = monitor_srv.server_address[1]
             print(
@@ -170,6 +182,13 @@ def run_headless_airplay(
                 "(close tab anytime for zero desktop footprint)",
                 flush=True,
             )
+            if not is_loopback_address(monitor_host):
+                token_note = "LAN token enabled" if resolved_token else "no token"
+                lan_note = "disabled until enabled locally" if monitor_lan_enabled is False else "enabled"
+                print(
+                    f"[headless-airplay] LAN monitor listening on http://{monitor_host}:{bound_port}/ ({token_note}, {lan_note})",
+                    flush=True,
+                )
 
         ux_proc = subprocess.Popen(ux_cmd, env=env, creationflags=creationflags)
         time.sleep(0.5)
@@ -235,10 +254,25 @@ def main(argv: list[str] | None = None) -> int:
         help="GStreamer H.264 decoder element (e.g. avdec_h264 or decodebin).",
     )
     parser.add_argument(
+        "--monitor-host",
+        default="127.0.0.1",
+        help="Monitor bind address (use 0.0.0.0 to allow LAN viewing).",
+    )
+    parser.add_argument(
         "--monitor-port",
         type=int,
         default=8765,
-        help="Localhost Web monitor port (0 disables on-demand monitor).",
+        help="Web monitor port (0 disables on-demand monitor).",
+    )
+    parser.add_argument(
+        "--monitor-token",
+        default=None,
+        help="Optional LAN access token for the monitor (localhost still bypasses auth; defaults to $XIAO_MONITOR_TOKEN).",
+    )
+    parser.add_argument(
+        "--lan-disabled",
+        action="store_true",
+        help="Bind --monitor-host with LAN access initially disabled until toggled on from localhost.",
     )
     args = parser.parse_args(argv)
     return run_headless_airplay(
@@ -250,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
         max_files=args.max_files,
         decoder=args.decoder,
         monitor_port=args.monitor_port,
+        monitor_host=args.monitor_host,
+        monitor_token=args.monitor_token,
+        monitor_lan_enabled=False if args.lan_disabled else None,
     )
 
 
