@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -147,8 +148,18 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
   .card h2 { margin: 0 0 10px 0; font-size: .98rem; color: var(--accent); }
   .stage { position: relative; background: #020617; border: 1px solid var(--border); border-radius: 10px; min-height: 320px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .stage.remote-active { border: 2px solid #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); cursor: crosshair; user-select: none; touch-action: none; }
   .stage img { display: block; width: 100%; height: auto; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .remote-panel { margin-top: 10px; padding: 10px; border-radius: 10px; background: #0f172a; border: 1px solid var(--border); display: none; gap: 8px; }
+  .remote-panel.visible { display: grid; }
+  .remote-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .remote-pad { padding: 10px 12px; border-radius: 8px; border: 1px dashed #334155; background: #020617; color: var(--muted); font-size: .82rem; line-height: 1.5; outline: none; cursor: pointer; }
+  .remote-pad.armed { border: 1.5px solid #22c55e; color: #dcfce7; background: rgba(5,46,22,0.45); }
+  .remote-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .remote-bar button { padding: 4px 9px; font-size: .78rem; }
+  .remote-text-row { display: flex; gap: 6px; align-items: center; }
+  .remote-text-row input { flex: 1; min-width: 0; padding: 6px 9px; border-radius: 6px; border: 1px solid #334155; background: #020617; color: var(--text); font: inherit; font-size: .82rem; }
   .empty { color: var(--muted); padding: 24px; text-align: center; font-size: .86rem; line-height: 1.6; }
   .meta-box { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #0f172a; border: 1px solid var(--border); font-size: .82rem; line-height: 1.5; }
   .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 10px; }
@@ -179,6 +190,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     <span id="healthBadge" class="pill">重连状态：正常</span>
     <span id="keepAwakeBadge" class="pill" title="防锁屏保活状态">保活：关闭</span>
     <button id="mirrorBtn" class="sec" onclick="triggerSafeMirror()" title="安全拉开控制中心镜像面板（不盲点）">拉开镜像面板</button>
+    <button id="remoteToggleBtn" class="sec" style="display:none" onclick="toggleRemoteControl()" title="启用后所有键盘按键与画面点击直接发送给 iPhone">接管手机键鼠：已关闭</button>
     <button id="keepAwakeQuickBtn" class="sec" style="display:none" onclick="quickToggleKeepAwake()">开启保活</button>
     <button id="lanToggleBtn" class="sec" style="display:none" onclick="toggleLanAccess()">局域网访问：已关闭</button>
     <button id="pauseBtn" class="sec" onclick="togglePause()">暂停刷新</button>
@@ -208,7 +220,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   <div class="card">
     <h2>1. 手机实时画面 + 最新动作标注</h2>
     <div class="stage" id="stage">
-      <img id="liveImg" alt="iPhone Live Screen" style="display:none">
+      <img id="liveImg" alt="iPhone Live Screen" draggable="false" style="display:none">
       <canvas id="overlayCanvas"></canvas>
       <div id="emptyHint" class="empty">
         当前后台尚未收到投屏画面。<br>
@@ -216,6 +228,31 @@ MONITOR_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div id="latestBox" class="meta-box">最近动作：暂无</div>
+    <div id="remotePanel" class="remote-panel">
+      <div class="remote-head">
+        <span style="font-weight:600;font-size:.86rem;color:#38bdf8">手机实时键鼠接管（仅作用于 iPhone）</span>
+        <span id="remoteStatus" class="pill">未接管</span>
+      </div>
+      <div id="remoteKeyPad" tabindex="0" class="remote-pad" onclick="if(isLocalhost && !remoteActive) setRemoteActive(true);">
+        点击右上「接管手机键鼠」或点击此处激活后，键盘输入与上方画面点击/拖拽将<b>仅通过蓝牙发送给 iPhone</b>，不会触发当前 PC 浏览器操作；按 <b>Ctrl+Shift+Esc</b> 或再点按钮立即退出。
+      </div>
+      <div class="remote-bar">
+        <label style="display:flex;align-items:center;gap:4px;font-size:.78rem;color:var(--muted);cursor:pointer">
+          <input id="ctrlAsCmd" type="checkbox"> Ctrl 映射为 iOS ⌘
+        </label>
+        <button class="sec" onclick="sendQuickKey('SPACE',['CMD'])">⌘Space 搜索</button>
+        <button class="sec" onclick="sendQuickKey('SPACE',['CTRL'])">⌃Space 切输入法</button>
+        <button class="sec" onclick="sendQuickKey('CAPSLOCK',[])">CapsLock</button>
+        <button class="sec" onclick="sendQuickKey('h',['CMD'])">⌘H 主屏</button>
+        <button class="sec" onclick="sendQuickKey('ENTER',[])">Enter</button>
+        <button class="sec" onclick="sendQuickKey('BACKSPACE',[])">退格</button>
+        <button class="sec" onclick="sendQuickKey('ESC',[])">Esc</button>
+      </div>
+      <div class="remote-text-row">
+        <input id="remoteTextInput" type="text" placeholder="批量发送 ASCII 英文/数字/网址/密码到手机…">
+        <button class="ok" onclick="sendBatchText()">发送文本</button>
+      </div>
+    </div>
   </div>
 
   <div style="display:grid;gap:14px">
@@ -245,6 +282,133 @@ let keepAwakeEnabled = false;
 let refreshMs = 700;
 let refreshTimer = null;
 let activeIntervention = null;
+let isLocalhost = false;
+let remoteActive = false;
+let remoteDrag = null;
+let remoteFeedback = null;
+let hidQueue = Promise.resolve();
+
+const MODIFIER_CODES = new Set([
+  'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
+  'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight',
+]);
+
+const CODE_KEY_MAP = {
+  Enter: 'ENTER', NumpadEnter: 'ENTER',
+  Escape: 'ESC', Backspace: 'BACKSPACE', Tab: 'TAB', Space: 'SPACE',
+  CapsLock: 'CAPSLOCK', Delete: 'DELETE',
+  Home: 'HOME', End: 'END', PageUp: 'PAGEUP', PageDown: 'PAGEDOWN',
+  ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  Semicolon: ';', Quote: "'", Backquote: '`', Comma: ',', Period: '.', Slash: '/',
+  NumpadDivide: '/', NumpadMultiply: '*', NumpadSubtract: '-', NumpadAdd: '+', NumpadDecimal: '.',
+};
+
+function mapEventToHidKey(e) {
+  const c = e.code || '';
+  if (/^Key[A-Z]$/.test(c)) return c.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(c)) return c.slice(5);
+  if (/^Numpad[0-9]$/.test(c)) return c.slice(6);
+  if (/^F([1-9]|1[0-2])$/.test(c)) return c;
+  if (CODE_KEY_MAP[c]) return CODE_KEY_MAP[c];
+  if (e.key && e.key.length === 1 && e.key.charCodeAt(0) >= 32 && e.key.charCodeAt(0) <= 126) {
+    return e.key === ' ' ? 'SPACE' : e.key.toLowerCase();
+  }
+  return null;
+}
+
+function enqueueHid(payload) {
+  hidQueue = hidQueue.then(async () => {
+    try {
+      const r = await fetch('/api/remote/hid', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json().catch(() => ({}));
+      const st = $('remoteStatus');
+      if (r.ok && d.ok) {
+        st.textContent = remoteActive ? `已接管：已发送 ${payload.action}` : '未接管';
+        st.className = remoteActive ? 'pill ok' : 'pill';
+      } else {
+        const err = (d.result && d.result.error) || d.error || ('HTTP ' + r.status);
+        st.textContent = `发送失败：${err}`;
+        st.className = 'pill err';
+      }
+    } catch (err) {
+      const st = $('remoteStatus');
+      st.textContent = `网络错误：${err}`;
+      st.className = 'pill err';
+    }
+  });
+  return hidQueue;
+}
+
+function setRemoteActive(on) {
+  const next = !!(on && isLocalhost);
+  if (next === remoteActive) return;
+  remoteActive = next;
+  const btn = $('remoteToggleBtn');
+  const stage = $('stage');
+  const pad = $('remoteKeyPad');
+  const st = $('remoteStatus');
+  if (remoteActive) {
+    btn.textContent = '接管手机键鼠：已开启（点击退出）';
+    btn.style.background = '#15803d';
+    btn.style.borderColor = '#22c55e';
+    stage.classList.add('remote-active');
+    pad.classList.add('armed');
+    st.textContent = '已接管：键盘/画面仅控制 iPhone';
+    st.className = 'pill ok';
+    pad.focus({ preventScroll: true });
+    scheduleRefresh();
+  } else {
+    btn.textContent = '接管手机键鼠：已关闭';
+    btn.style.background = '';
+    btn.style.borderColor = '';
+    stage.classList.remove('remote-active');
+    pad.classList.remove('armed');
+    st.textContent = '未接管';
+    st.className = 'pill';
+    remoteDrag = null;
+    fetch('/api/remote/release', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => {});
+    scheduleRefresh();
+  }
+  drawOverlay();
+}
+
+function toggleRemoteControl() {
+  setRemoteActive(!remoteActive);
+}
+
+function sendQuickKey(key, mods) {
+  if (!isLocalhost) return;
+  enqueueHid({ action: 'key_tap', key, mods: mods || [] });
+  if (remoteActive) $('remoteKeyPad').focus({ preventScroll: true });
+}
+
+function sendBatchText() {
+  if (!isLocalhost) return;
+  const inp = $('remoteTextInput');
+  const text = inp.value;
+  if (!text) return;
+  enqueueHid({ action: 'key_text', text });
+  inp.value = '';
+  if (remoteActive) $('remoteKeyPad').focus({ preventScroll: true });
+}
+
+function stageCoords(e) {
+  const img = $('liveImg');
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  return { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) };
+}
 
 function renderIntervention(inv, airplayHealth) {
   const hBadge = $('healthBadge');
@@ -335,6 +499,17 @@ async function quickToggleKeepAwake() {
 }
 
 function updateLanButton(mon) {
+  isLocalhost = !!(mon && mon.is_localhost);
+  const rBtn = $('remoteToggleBtn');
+  const rPanel = $('remotePanel');
+  if (isLocalhost) {
+    rBtn.style.display = 'inline-block';
+    rPanel.classList.add('visible');
+  } else {
+    rBtn.style.display = 'none';
+    rPanel.classList.remove('visible');
+    if (remoteActive) setRemoteActive(false);
+  }
   const btn = $('lanToggleBtn');
   if (!mon || !mon.is_localhost || !mon.can_serve_lan) {
     btn.style.display = 'none';
@@ -380,41 +555,60 @@ function drawOverlay() {
   canvas.height = img.clientHeight;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (!showOverlay || !latestOverlay) return;
-
   const w = canvas.width, h = canvas.height;
-  ctx.strokeStyle = '#ef4444';
-  ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
-  ctx.lineWidth = 3;
 
-  if (latestOverlay.type === 'tap' || latestOverlay.type === 'long_press' || latestOverlay.type === 'goto') {
-    const cx = latestOverlay.x * w, cy = latestOverlay.y * h;
-    const r = latestOverlay.type === 'long_press' ? 24 : 16;
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(cx - r - 8, cy); ctx.lineTo(cx + r + 8, cy);
-    ctx.moveTo(cx, cy - r - 8); ctx.lineTo(cx, cy + r + 8);
-    ctx.stroke();
-  } else if (latestOverlay.type === 'swipe') {
-    const x1 = latestOverlay.x1 * w, y1 = latestOverlay.y1 * h;
-    const x2 = latestOverlay.x2 * w, y2 = latestOverlay.y2 * h;
-    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-    ctx.beginPath(); ctx.arc(x1, y1, 7, 0, Math.PI * 2); ctx.fill();
-    const ang = Math.atan2(y2 - y1, x2 - x1);
-    ctx.beginPath();
-    ctx.moveTo(x2, y2);
-    ctx.lineTo(x2 - 14 * Math.cos(ang - 0.45), y2 - 14 * Math.sin(ang - 0.45));
-    ctx.lineTo(x2 - 14 * Math.cos(ang + 0.45), y2 - 14 * Math.sin(ang + 0.45));
-    ctx.closePath(); ctx.fillStyle = '#ef4444'; ctx.fill();
+  if (showOverlay && latestOverlay) {
+    ctx.strokeStyle = '#ef4444';
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+    ctx.lineWidth = 3;
+
+    if (latestOverlay.type === 'tap' || latestOverlay.type === 'long_press' || latestOverlay.type === 'goto') {
+      const cx = latestOverlay.x * w, cy = latestOverlay.y * h;
+      const r = latestOverlay.type === 'long_press' ? 24 : 16;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - r - 8, cy); ctx.lineTo(cx + r + 8, cy);
+      ctx.moveTo(cx, cy - r - 8); ctx.lineTo(cx, cy + r + 8);
+      ctx.stroke();
+    } else if (latestOverlay.type === 'swipe') {
+      const x1 = latestOverlay.x1 * w, y1 = latestOverlay.y1 * h;
+      const x2 = latestOverlay.x2 * w, y2 = latestOverlay.y2 * h;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x1, y1, 7, 0, Math.PI * 2); ctx.fill();
+      const ang = Math.atan2(y2 - y1, x2 - x1);
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - 14 * Math.cos(ang - 0.45), y2 - 14 * Math.sin(ang - 0.45));
+      ctx.lineTo(x2 - 14 * Math.cos(ang + 0.45), y2 - 14 * Math.sin(ang + 0.45));
+      ctx.closePath(); ctx.fillStyle = '#ef4444'; ctx.fill();
+    }
+
+    if (latestOverlay.label) {
+      ctx.font = 'bold 12px system-ui,sans-serif';
+      const textW = ctx.measureText(latestOverlay.label).width;
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+      ctx.fillRect(8, 8, textW + 16, 24);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(latestOverlay.label, 16, 24);
+    }
   }
 
-  if (latestOverlay.label) {
-    ctx.font = 'bold 12px system-ui,sans-serif';
-    const textW = ctx.measureText(latestOverlay.label).width;
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
-    ctx.fillRect(8, 8, textW + 16, 24);
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillText(latestOverlay.label, 16, 24);
+  const preview = remoteDrag
+    ? { type: 'swipe', x1: remoteDrag.x1, y1: remoteDrag.y1, x2: remoteDrag.x2, y2: remoteDrag.y2 }
+    : remoteFeedback;
+  if (preview) {
+    ctx.strokeStyle = '#22c55e';
+    ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
+    ctx.lineWidth = 3;
+    if (preview.type === 'swipe') {
+      ctx.beginPath();
+      ctx.moveTo(preview.x1 * w, preview.y1 * h);
+      ctx.lineTo(preview.x2 * w, preview.y2 * h);
+      ctx.stroke();
+      ctx.beginPath(); ctx.arc(preview.x2 * w, preview.y2 * h, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(preview.x * w, preview.y * h, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
   }
 }
 
@@ -528,13 +722,94 @@ async function refreshAll() {
 
 function scheduleRefresh() {
   if (refreshTimer) clearTimeout(refreshTimer);
+  const interval = remoteActive ? Math.min(refreshMs, 300) : refreshMs;
   refreshTimer = setTimeout(async () => {
     if (!paused) {
       await refreshAll();
     }
     scheduleRefresh();
-  }, refreshMs);
+  }, interval);
 }
+
+window.addEventListener('keydown', (e) => {
+  if (!remoteActive) return;
+  if (e.ctrlKey && e.shiftKey && e.code === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    setRemoteActive(false);
+    return;
+  }
+  if (document.activeElement === $('remoteTextInput')) {
+    if (e.code === 'Enter') {
+      e.preventDefault();
+      sendBatchText();
+    }
+    return;
+  }
+  if (activeIntervention) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (MODIFIER_CODES.has(e.code)) return;
+  const key = mapEventToHidKey(e);
+  if (!key) return;
+  if (e.repeat && (key === 'CAPSLOCK' || key === 'ESC' || key === 'ENTER')) return;
+  const mods = [];
+  if (e.shiftKey) mods.push('SHIFT');
+  if (e.altKey) mods.push('ALT');
+  const mapCtrlCmd = $('ctrlAsCmd').checked;
+  if (e.metaKey || (e.ctrlKey && mapCtrlCmd)) mods.push('CMD');
+  else if (e.ctrlKey) mods.push('CTRL');
+  enqueueHid({ action: 'key_tap', key, mods });
+}, true);
+
+(function initStageRemote() {
+  const stage = $('stage');
+  stage.addEventListener('contextmenu', (e) => {
+    if (remoteActive) e.preventDefault();
+  });
+  stage.addEventListener('pointerdown', (e) => {
+    if (!remoteActive || e.button !== 0) return;
+    const pt = stageCoords(e);
+    if (!pt) return;
+    e.preventDefault();
+    stage.setPointerCapture(e.pointerId);
+    remoteDrag = { pointerId: e.pointerId, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, t0: performance.now() };
+    $('remoteKeyPad').focus({ preventScroll: true });
+    drawOverlay();
+  });
+  stage.addEventListener('pointermove', (e) => {
+    if (!remoteDrag || e.pointerId !== remoteDrag.pointerId) return;
+    const pt = stageCoords(e);
+    if (!pt) return;
+    remoteDrag.x2 = pt.x;
+    remoteDrag.y2 = pt.y;
+    drawOverlay();
+  });
+  const finishDrag = (e, cancelled) => {
+    if (!remoteDrag || e.pointerId !== remoteDrag.pointerId) return;
+    const drag = remoteDrag;
+    remoteDrag = null;
+    if (cancelled) { drawOverlay(); return; }
+    const dt = performance.now() - drag.t0;
+    const dist = Math.hypot(drag.x2 - drag.x1, drag.y2 - drag.y1);
+    if (dist >= 0.035) {
+      const dur = Math.max(180, Math.min(900, Math.round(dt)));
+      enqueueHid({ action: 'swipe', x1: drag.x1, y1: drag.y1, x2: drag.x2, y2: drag.y2, duration_ms: dur });
+      remoteFeedback = { type: 'swipe', x1: drag.x1, y1: drag.y1, x2: drag.x2, y2: drag.y2 };
+    } else if (dt >= 480) {
+      const ms = Math.max(500, Math.min(1500, Math.round(dt)));
+      enqueueHid({ action: 'long_press', x: drag.x1, y: drag.y1, ms });
+      remoteFeedback = { type: 'tap', x: drag.x1, y: drag.y1 };
+    } else {
+      enqueueHid({ action: 'tap', x: drag.x1, y: drag.y1 });
+      remoteFeedback = { type: 'tap', x: drag.x1, y: drag.y1 };
+    }
+    drawOverlay();
+    setTimeout(() => { remoteFeedback = null; drawOverlay(); }, 550);
+  };
+  stage.addEventListener('pointerup', (e) => finishDrag(e, false));
+  stage.addEventListener('pointercancel', (e) => finishDrag(e, true));
+})();
 
 refreshAll().then(scheduleRefresh);
 window.addEventListener('resize', drawOverlay);
@@ -997,6 +1272,205 @@ def _default_safe_reconnect(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "stage": "exception", "reason": str(exc), "action_taken": "none"}
 
 
+def _clamp_unit(value: Any, default: float = 0.5) -> float:
+    raw = default if value is None else float(value)
+    return round(max(0.0, min(1.0, raw)), 4)
+
+
+def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
+    raw = default if value is None else int(value)
+    return max(lo, min(hi, raw))
+
+
+ALLOWED_REMOTE_MODS = ("CTRL", "SHIFT", "ALT", "CMD", "GUI", "WIN")
+
+
+def _normalize_remote_hid(
+    body: dict[str, Any], hid_cfg: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Validate and normalize a Web remote-control HID request into (cmd, params)."""
+    action = str(body.get("action") or "").strip().lower()
+    if action == "tap":
+        btn = "right" if str(body.get("button") or "").strip().lower() == "right" else "left"
+        return (
+            "tap",
+            {
+                "x": _clamp_unit(body.get("x")),
+                "y": _clamp_unit(body.get("y")),
+                "button": btn,
+                "count": _clamp_int(body.get("count"), 1, 2, 1),
+                "wake_nudge": bool(
+                    hid_cfg.get("tap_wake_nudge", True)
+                    if body.get("wake_nudge") is None
+                    else body.get("wake_nudge")
+                ),
+                "pre_delay_ms": _clamp_int(
+                    body.get("pre_delay_ms"),
+                    0,
+                    500,
+                    int(hid_cfg.get("tap_pre_delay_ms", 80)),
+                ),
+                "hold_ms": _clamp_int(
+                    body.get("hold_ms"),
+                    20,
+                    500,
+                    int(hid_cfg.get("tap_hold_ms", 55)),
+                ),
+            },
+        )
+    if action == "long_press":
+        return (
+            "long_press",
+            {
+                "x": _clamp_unit(body.get("x")),
+                "y": _clamp_unit(body.get("y")),
+                "ms": _clamp_int(body.get("ms"), 200, 3000, 650),
+                "button": "left",
+            },
+        )
+    if action == "swipe":
+        return (
+            "swipe",
+            {
+                "x1": _clamp_unit(body.get("x1")),
+                "y1": _clamp_unit(body.get("y1")),
+                "x2": _clamp_unit(body.get("x2")),
+                "y2": _clamp_unit(body.get("y2")),
+                "duration_ms": _clamp_int(body.get("duration_ms"), 80, 3000, 320),
+                "button": "left",
+                "hold_end_ms": _clamp_int(
+                    body.get("hold_end_ms"),
+                    0,
+                    1000,
+                    int(hid_cfg.get("swipe_hold_end_ms", 120)),
+                ),
+            },
+        )
+    if action == "mouse_goto":
+        return (
+            "mouse_goto",
+            {
+                "x": _clamp_unit(body.get("x")),
+                "y": _clamp_unit(body.get("y")),
+            },
+        )
+    if action == "key_tap":
+        raw_key = body.get("key")
+        if not isinstance(raw_key, str):
+            raise ValueError("missing_key")
+        key = "SPACE" if raw_key == " " else raw_key.strip()
+        if not key or len(key) > 16 or any(ord(ch) < 32 or ord(ch) > 126 for ch in key):
+            raise ValueError("missing_key")
+        mods_in = body.get("mods") or []
+        mods: list[str] = []
+        if isinstance(mods_in, list):
+            for item in mods_in:
+                m = str(item or "").strip().upper()
+                if m in ALLOWED_REMOTE_MODS and m not in mods:
+                    mods.append(m)
+        params: dict[str, Any] = {"key": key}
+        if mods:
+            params["mods"] = mods
+        return ("key_tap", params)
+    if action == "key_text":
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str) or not raw_text:
+            raise ValueError("missing_text")
+        if len(raw_text) > 256:
+            raise ValueError("text_too_long")
+        return ("key_text", {"text": raw_text})
+    raise ValueError("unsupported_action")
+
+
+class _MonitorHidBridge:
+    """Serialized, auto-closing HID bridge for low-latency Web remote control."""
+
+    def __init__(
+        self,
+        idle_close_sec: float = 2.0,
+        client_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.idle_close_sec = float(idle_close_sec)
+        self._client_factory = client_factory
+        self._lock = threading.Lock()
+        self._client: Any = None
+        self._idle_timer: threading.Timer | None = None
+
+    def _cancel_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _close_client_locked(self) -> None:
+        self._cancel_timer_locked()
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
+    def _schedule_idle_close_locked(self) -> None:
+        self._cancel_timer_locked()
+        if self.idle_close_sec > 0:
+            timer = threading.Timer(self.idle_close_sec, self.release)
+            timer.daemon = True
+            timer.start()
+            self._idle_timer = timer
+
+    def _ensure_client_locked(self) -> Any:
+        if self._client is not None:
+            ser = getattr(self._client, "_ser", None)
+            if ser is None or getattr(ser, "is_open", True):
+                return self._client
+            self._close_client_locked()
+
+        if self._client_factory is not None:
+            cli = self._client_factory()
+        else:
+            from host.xiao_client import XiaoClient
+
+            port = os.environ.get("XIAO_PORT") or None
+            cli = XiaoClient(port=port, timeout=6.0)
+        if hasattr(cli, "open"):
+            cli.open()
+        ser = getattr(cli, "_ser", None)
+        if ser is not None and hasattr(ser, "write"):
+            ser.write(b"\n")
+            ser.flush()
+            time.sleep(0.05)
+            ser.reset_input_buffer()
+        self._client = cli
+        return cli
+
+    def execute(self, cmd: str, **params: Any) -> dict[str, Any]:
+        mode = os.environ.get("XIAO_TRANSPORT", "serial").strip().lower()
+        with self._lock:
+            if self._client_factory is None and mode in ("http", "ble"):
+                try:
+                    from mcp_server.transport import XiaoTransport
+
+                    return XiaoTransport(mode=mode).request(cmd, timeout=6.0, **params)
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "transport": mode}
+
+            last_exc: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    cli = self._ensure_client_locked()
+                    res = cli.request(cmd, timeout=6.0, **params)
+                    self._schedule_idle_close_locked()
+                    return res if isinstance(res, dict) else {"ok": bool(res)}
+                except Exception as exc:
+                    last_exc = exc
+                    self._close_client_locked()
+            return {"ok": False, "error": str(last_exc or "serial_error")}
+
+    def release(self) -> None:
+        with self._lock:
+            self._close_client_locked()
+
+
 class _MonitorState:
     def __init__(
         self,
@@ -1009,6 +1483,7 @@ class _MonitorState:
         apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         health_provider: Callable[[], dict[str, Any]] | None = None,
         reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        hid_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.live_dir = Path(live_dir) if live_dir is not None else default_live_dir()
@@ -1025,6 +1500,8 @@ class _MonitorState:
         self.apply_device_fn = apply_device_fn
         self.health_provider = health_provider
         self.reconnect_fn = reconnect_fn
+        self.hid_fn = hid_fn
+        self._hid_bridge = _MonitorHidBridge(idle_close_sec=2.0)
         self.token = (token or "").strip()
         self.bind_host = bind_host
         self.can_serve_lan = not is_loopback_address(bind_host)
@@ -1085,6 +1562,25 @@ class _MonitorState:
             return res if isinstance(res, dict) else {"ok": bool(res)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def execute_remote_hid(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        hid_cfg = self.settings_store.get().get("hid", {})
+        try:
+            cmd, params = _normalize_remote_hid(body, hid_cfg)
+        except (ValueError, TypeError) as exc:
+            return (400, {"ok": False, "error": str(exc)})
+        try:
+            if self.hid_fn is not None:
+                res = self.hid_fn({"cmd": cmd, **params})
+                res_dict = res if isinstance(res, dict) else {"ok": bool(res)}
+            else:
+                res_dict = self._hid_bridge.execute(cmd, **params)
+            return (200, {"ok": bool(res_dict.get("ok")), "action": cmd, "result": res_dict})
+        except Exception as exc:
+            return (500, {"ok": False, "action": cmd, "error": str(exc)})
+
+    def release_remote_hid(self) -> None:
+        self._hid_bridge.release()
 
 
 def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
@@ -1350,6 +1846,8 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 "/api/keep_awake",
                 "/api/intervention/decision",
                 "/api/reconnect_airplay",
+                "/api/remote/hid",
+                "/api/remote/release",
             ):
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
@@ -1404,6 +1902,16 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/reconnect_airplay":
                 rc_info = state.trigger_safe_reconnect()
                 self._send_json(200, {"ok": bool(rc_info.get("ok")), "reconnect": rc_info})
+                return
+
+            if path == "/api/remote/hid":
+                code, resp_obj = state.execute_remote_hid(body)
+                self._send_json(code, resp_obj)
+                return
+
+            if path == "/api/remote/release":
+                state.release_remote_hid()
+                self._send_json(200, {"ok": True, "released": True})
                 return
 
             if path == "/api/lan_access":
@@ -1485,6 +1993,7 @@ def start_monitor_thread(
     apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     health_provider: Callable[[], dict[str, Any]] | None = None,
     reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    hid_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Start Live Monitor HTTP server in a daemon thread (loopback bypasses token auth)."""
     resolved_token = (
@@ -1500,6 +2009,7 @@ def start_monitor_thread(
         apply_device_fn=apply_device_fn,
         health_provider=health_provider,
         reconnect_fn=reconnect_fn,
+        hid_fn=hid_fn,
     )
     server = ThreadingHTTPServer((host, port), _make_handler(state))
     thread = threading.Thread(target=server.serve_forever, name="xiao-monitor", daemon=True)
