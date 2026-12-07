@@ -1,6 +1,6 @@
 # 接口与协议参考（API & Protocol Reference）
 
-本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**27 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
+本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**28 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
 
 ---
 
@@ -88,6 +88,7 @@
   - `GET /settings`：专用中文平台设置页（Keep-Awake、HID 默认值、Scroll Capture、监控台与局域网访问、连接恢复/安全重连与超时保护）
   - `GET /api/health`、`GET /api/live.jpg`、`GET /api/latest`（含 `settings`、`airplay_health`、`intervention`）、`GET /api/settings`、`GET /api/sessions`、`GET /api/sessions/<id>`、`GET /api/sessions/<id>/frames/<file>`
   - `POST /api/intervention/decision`、`POST /api/reconnect_airplay`（本机或已授权局域网可提交继续/延长/安全开镜像/中止决策；开镜像严格遵守不盲点策略）
+  - `POST /api/remote/hid`、`POST /api/remote/release`（**严格仅限本机回环访问**，用于监控台网页实时接管 iPhone 键鼠；支持 `tap` / `long_press` / `swipe` / `mouse_goto` / `key_tap` / `key_text` 串行转发，闲置 2 秒或关闭接管时自动释放串口）
   - `POST /api/settings`、`POST /api/keep_awake`、`POST /api/lan_access`（**严格仅限本机回环访问**，非本机返回 `403 localhost_only`）
 
 ---
