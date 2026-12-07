@@ -37,6 +37,9 @@ EXPECTED_TOOLS = {
     "phone_type_text",
     "phone_key_tap",
     "phone_batch",
+    "phone_keep_awake",
+    "platform_settings_get",
+    "platform_settings_update",
     "android_list_apps",
     "android_launch_app",
     "android_foreground_app",
@@ -231,6 +234,7 @@ class PlaybookAndMcpTests(unittest.TestCase):
                 env["XIAO_PLAYBOOKS_LOCAL_DIR"] = tmpdir
                 env["XIAO_PLAYBOOK_DIRS"] = plugdir
                 env["XIAO_AUDIT_LOG_DIR"] = logdir
+                env["XIAO_SETTINGS_PATH"] = str(Path(logdir) / "platform_settings.json")
                 params = StdioServerParameters(
                     command=sys.executable,
                     args=["-m", "mcp_server.server"],
@@ -345,6 +349,39 @@ class PlaybookAndMcpTests(unittest.TestCase):
                         sh_data = json.loads(sh.content[0].text)
                         self.assertTrue(sh_data["ok"])
                         self.assertEqual(sh_data["session"]["session_id"], sid)
+
+                        # 6. Platform settings & keep_awake tools
+                        sg = await session.call_tool("platform_settings_get", {})
+                        sg_data = json.loads(sg.content[0].text)
+                        self.assertTrue(sg_data["ok"])
+                        self.assertEqual(sg_data["settings"]["keep_awake"]["interval_sec"], 18)
+
+                        su = await session.call_tool(
+                            "platform_settings_update",
+                            {
+                                "patch": {
+                                    "keep_awake": {"interval_sec": 2, "ttl_sec": 120},
+                                    "hid": {"swipe_hold_end_ms": 200},
+                                }
+                            },
+                        )
+                        su_data = json.loads(su.content[0].text)
+                        self.assertTrue(su_data["ok"])
+                        self.assertEqual(su_data["settings"]["keep_awake"]["interval_sec"], 5)
+                        self.assertEqual(su_data["settings"]["hid"]["swipe_hold_end_ms"], 200)
+
+                        ka = await session.call_tool(
+                            "phone_keep_awake",
+                            {"enabled": True, "interval_sec": 30},
+                        )
+                        ka_data = json.loads(ka.content[0].text)
+                        self.assertIsInstance(ka_data, dict)
+                        self.assertIn("ok", ka_data)
+
+                        sg2 = await session.call_tool("platform_settings_get", {})
+                        sg2_data = json.loads(sg2.content[0].text)
+                        self.assertTrue(sg2_data["settings"]["keep_awake"]["enabled"])
+                        self.assertEqual(sg2_data["settings"]["keep_awake"]["interval_sec"], 30)
 
         asyncio.run(_run())
 

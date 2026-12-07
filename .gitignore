@@ -28,6 +28,7 @@ vision/.live/
 logs/sessions/
 logs/captures/
 logs/latest_action.json
+logs/platform_settings.json
 
 # Local user-taught playbooks (kept private on host)
 playbooks/local/*.yaml

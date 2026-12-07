@@ -44,6 +44,13 @@ def _summarize_result(action: str, result: Any) -> tuple[bool, str]:
                 f"backtracks={result.get('backtrack_count', 0)} "
                 f"reason={result.get('bottom_reason', '')}"
             ).strip()
+        if action == "phone_keep_awake":
+            return True, (
+                f"enabled={result.get('keep_awake_enabled', '')} "
+                f"interval={result.get('keep_awake_interval_sec', '')}s"
+            ).strip()
+        if action in ("platform_settings_get", "platform_settings_update"):
+            return True, action
         if action == "android_list_apps":
             return True, f"count={result.get('count', 0)}"
         if action == "playbook_search":

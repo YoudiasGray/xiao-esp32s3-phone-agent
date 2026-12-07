@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from mcp_server import android_tools  # noqa: E402
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
+from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
 from vision.screen_capture import (  # noqa: E402
     capture_android,
@@ -57,6 +58,7 @@ mcp = FastMCP("xiao-phone-agent", instructions=SERVER_INSTRUCTIONS)
 transport = XiaoTransport()
 store = PlaybookStore()
 audit = AuditLogger()
+settings_store = PlatformSettingsStore()
 
 
 def _record(
@@ -257,41 +259,53 @@ async def scroll_capture_series(
     source: str = "auto",
     target: str = "",
     out_dir: str = "",
-    max_pages: int = 20,
+    max_pages: int | None = None,
     x1: float = 0.5,
-    y1: float = 0.72,
+    y1: float | None = None,
     x2: float = 0.5,
-    y2: float = 0.30,
-    duration_ms: int = 420,
-    hold_end_ms: int = 150,
-    settle_sec: float = 0.55,
+    y2: float | None = None,
+    duration_ms: int | None = None,
+    hold_end_ms: int | None = None,
+    settle_sec: float | None = None,
     top_ignore: float = 0.10,
     bottom_ignore: float = 0.14,
     right_ignore: float = 0.06,
-    min_overlap_ratio: float = 0.08,
+    min_overlap_ratio: float | None = None,
     max_backtracks: int = 2,
     auto_crop: bool = True,
     max_dim: int = 1280,
 ) -> dict[str, Any]:
     """解耦长列表连续翻页截图原语：自动裁边分析中间内容带，检测触底停机与过冲回拉补拍，输出不可变目录与 manifest.json。"""
     t0 = time.perf_counter()
+    st = await asyncio.to_thread(settings_store.get)
+    sc_cfg = st["scroll_capture"]
+    hid_cfg = st["hid"]
+    eff_max_pages = int(sc_cfg["max_pages"]) if max_pages is None else max_pages
+    eff_duration_ms = int(sc_cfg["duration_ms"]) if duration_ms is None else duration_ms
+    eff_hold_end_ms = int(hid_cfg["swipe_hold_end_ms"]) if hold_end_ms is None else hold_end_ms
+    eff_settle_sec = float(sc_cfg["settle_sec"]) if settle_sec is None else settle_sec
+    eff_min_overlap = float(sc_cfg["min_overlap_ratio"]) if min_overlap_ratio is None else min_overlap_ratio
+    half_span = float(sc_cfg["step_ratio"]) / 2.0
+    eff_y1 = round(0.50 + half_span, 4) if y1 is None else y1
+    eff_y2 = round(0.50 - half_span, 4) if y2 is None else y2
+
     req_args: dict[str, Any] = {
         "note": note,
         "source": source,
         "target": target,
         "out_dir": out_dir,
-        "max_pages": max_pages,
+        "max_pages": eff_max_pages,
         "x1": x1,
-        "y1": y1,
+        "y1": eff_y1,
         "x2": x2,
-        "y2": y2,
-        "duration_ms": duration_ms,
-        "hold_end_ms": hold_end_ms,
-        "settle_sec": settle_sec,
+        "y2": eff_y2,
+        "duration_ms": eff_duration_ms,
+        "hold_end_ms": eff_hold_end_ms,
+        "settle_sec": eff_settle_sec,
         "top_ignore": top_ignore,
         "bottom_ignore": bottom_ignore,
         "right_ignore": right_ignore,
-        "min_overlap_ratio": min_overlap_ratio,
+        "min_overlap_ratio": eff_min_overlap,
         "max_backtracks": max_backtracks,
         "auto_crop": auto_crop,
         "max_dim": max_dim,
@@ -321,18 +335,18 @@ async def scroll_capture_series(
         source=source,
         target=target,
         note=note,
-        max_pages=max_pages,
+        max_pages=eff_max_pages,
         x1=x1,
-        y1=y1,
+        y1=eff_y1,
         x2=x2,
-        y2=y2,
-        duration_ms=duration_ms,
-        hold_end_ms=hold_end_ms,
-        settle_sec=settle_sec,
+        y2=eff_y2,
+        duration_ms=eff_duration_ms,
+        hold_end_ms=eff_hold_end_ms,
+        settle_sec=eff_settle_sec,
         top_ignore=top_ignore,
         bottom_ignore=bottom_ignore,
         right_ignore=right_ignore,
-        min_overlap_ratio=min_overlap_ratio,
+        min_overlap_ratio=eff_min_overlap,
         max_backtracks=max_backtracks,
         auto_crop=auto_crop,
         max_dim=max_dim,
@@ -346,15 +360,34 @@ async def scroll_capture_series(
 
 @mcp.tool()
 async def phone_tap(
-    x: float, y: float, button: str = "left", count: int = 1
+    x: float,
+    y: float,
+    button: str = "left",
+    count: int = 1,
+    wake_nudge: bool | None = None,
+    pre_delay_ms: int | None = None,
+    hold_ms: int | None = None,
 ) -> dict[str, Any]:
     """在手机屏幕归一化坐标 (x, y) ∈ [0.0, 1.0] 执行物理蓝牙点击（兼容 iOS 辅助触控）。"""
     t0 = time.perf_counter()
-    res = await transport.arequest("tap", x=x, y=y, button=button, count=count)
+    hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
+    eff_nudge = bool(hid_cfg["tap_wake_nudge"]) if wake_nudge is None else wake_nudge
+    eff_pre = int(hid_cfg["tap_pre_delay_ms"]) if pre_delay_ms is None else pre_delay_ms
+    eff_hold = int(hid_cfg["tap_hold_ms"]) if hold_ms is None else hold_ms
+    req_kwargs: dict[str, Any] = {
+        "x": x,
+        "y": y,
+        "button": button,
+        "count": count,
+        "wake_nudge": eff_nudge,
+        "pre_delay_ms": eff_pre,
+        "hold_ms": eff_hold,
+    }
+    res = await transport.arequest("tap", **req_kwargs)
     await asyncio.to_thread(
         _record,
         "phone_tap",
-        {"x": x, "y": y, "button": button, "count": count},
+        req_kwargs,
         res,
         t0,
     )
@@ -386,10 +419,14 @@ async def phone_swipe(
     y2: float,
     duration_ms: int = 350,
     button: str = "left",
-    hold_end_ms: int | None = 120,
+    hold_end_ms: int | None = None,
 ) -> dict[str, Any]:
     """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)；末尾停留 hold_end_ms 抑制 iOS 惯性过冲。"""
     t0 = time.perf_counter()
+    hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
+    eff_hold_end = (
+        int(hid_cfg["swipe_hold_end_ms"]) if hold_end_ms is None else hold_end_ms
+    )
     req_kwargs: dict[str, Any] = {
         "x1": x1,
         "y1": y1,
@@ -397,9 +434,8 @@ async def phone_swipe(
         "y2": y2,
         "duration_ms": duration_ms,
         "button": button,
+        "hold_end_ms": eff_hold_end,
     }
-    if hold_end_ms is not None:
-        req_kwargs["hold_end_ms"] = hold_end_ms
     res = await transport.arequest("swipe", **req_kwargs)
     await asyncio.to_thread(
         _record,
@@ -609,6 +645,108 @@ async def playbook_delete(playbook_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def phone_keep_awake(
+    enabled: bool | None = None,
+    interval_sec: int | None = None,
+    ttl_sec: int | None = None,
+    jitter: int | None = None,
+    persist: bool = False,
+) -> dict[str, Any]:
+    """控制开发板蓝牙防锁屏保活（Keep-Awake）：在 BLE 已加密连接且空闲时周期性微幅唤醒指针。"""
+    t0 = time.perf_counter()
+    patch: dict[str, Any] = {}
+    if enabled is not None:
+        patch["enabled"] = enabled
+    if interval_sec is not None:
+        patch["interval_sec"] = interval_sec
+    if ttl_sec is not None:
+        patch["ttl_sec"] = ttl_sec
+    if jitter is not None:
+        patch["jitter"] = jitter
+    st = await asyncio.to_thread(
+        settings_store.update if patch else settings_store.get,
+        *([{"keep_awake": patch}] if patch else []),
+    )
+    ka = st["keep_awake"]
+    req_kwargs: dict[str, Any] = {
+        "enabled": bool(ka["enabled"]) if enabled is None else bool(enabled),
+        "interval_sec": int(ka["interval_sec"]),
+        "ttl_sec": int(ka["ttl_sec"]),
+        "jitter": int(ka["jitter"]),
+        "persist": bool(persist),
+    }
+    res = await transport.arequest("keep_awake", timeout=5.0, **req_kwargs)
+    await asyncio.to_thread(_record, "phone_keep_awake", req_kwargs, res, t0)
+    return res
+
+
+@mcp.tool()
+async def platform_settings_get() -> dict[str, Any]:
+    """读取本机持久化的平台运行参数（Keep-Awake、HID 默认值、长列表抓拍、监控台设置）。"""
+    t0 = time.perf_counter()
+    st = await asyncio.to_thread(settings_store.get)
+    res = {"ok": True, "path": str(settings_store.path), "settings": st}
+    await asyncio.to_thread(_record, "platform_settings_get", {}, res, t0)
+    return res
+
+
+@mcp.tool()
+async def platform_settings_update(
+    patch: dict[str, Any] | None = None,
+    reset: bool = False,
+    apply_to_device: bool = False,
+) -> dict[str, Any]:
+    """更新本机平台设置（自动类型校验与边界钳位），可选同步下发到 XIAO 开发板 NVS。"""
+    t0 = time.perf_counter()
+    if reset:
+        updated = await asyncio.to_thread(settings_store.reset)
+    else:
+        updated = await asyncio.to_thread(settings_store.update, patch or {})
+
+    res: dict[str, Any] = {
+        "ok": True,
+        "path": str(settings_store.path),
+        "settings": updated,
+    }
+    if apply_to_device:
+        ka = updated["keep_awake"]
+        hid = updated["hid"]
+        ka_res, hid_res = await asyncio.gather(
+            transport.arequest(
+                "keep_awake",
+                timeout=4.0,
+                enabled=bool(ka["enabled"]),
+                interval_sec=int(ka["interval_sec"]),
+                ttl_sec=int(ka["ttl_sec"]),
+                jitter=int(ka["jitter"]),
+                persist=True,
+            ),
+            transport.arequest(
+                "hid_config_set",
+                timeout=4.0,
+                tap_wake_nudge=bool(hid["tap_wake_nudge"]),
+                tap_pre_delay_ms=int(hid["tap_pre_delay_ms"]),
+                tap_hold_ms=int(hid["tap_hold_ms"]),
+                swipe_hold_end_ms=int(hid["swipe_hold_end_ms"]),
+            ),
+        )
+        res["device_sync"] = {
+            "ok": bool(ka_res.get("ok") and hid_res.get("ok")),
+            "keep_awake": ka_res,
+            "hid": hid_res,
+        }
+
+    await asyncio.to_thread(
+        _record,
+        "platform_settings_update",
+        {"patch": patch or {}, "reset": reset, "apply_to_device": apply_to_device},
+        res,
+        t0,
+    )
+    return res
+
+
+@mcp.tool()
 async def session_start(
     request: str,
     platform: str = "ios",
@@ -616,8 +754,8 @@ async def session_start(
     plan: str = "",
     playbook_id: str = "",
 ) -> dict[str, Any]:
-    """开启一次结构化执行审计会话，记录用户需求、AI 分析判断与拟定执行计划。"""
-    return await asyncio.to_thread(
+    """开启一次结构化执行审计会话，记录用户需求、AI 分析判断与拟定执行计划；若启用会话自动保活则同步开启。"""
+    res = await asyncio.to_thread(
         audit.start_session,
         request=request,
         platform=platform,
@@ -625,6 +763,20 @@ async def session_start(
         plan=plan,
         playbook_id=playbook_id,
     )
+    try:
+        ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
+        if ka.get("auto_on_session"):
+            await transport.arequest(
+                "keep_awake",
+                timeout=3.0,
+                enabled=True,
+                interval_sec=int(ka["interval_sec"]),
+                ttl_sec=int(ka["ttl_sec"]),
+                jitter=int(ka["jitter"]),
+            )
+    except Exception:
+        pass
+    return res
 
 
 @mcp.tool()
@@ -634,14 +786,21 @@ async def session_finish(
     lessons: str = "",
     session_id: str = "",
 ) -> dict[str, Any]:
-    """结束当前（或指定）审计会话并生成 Markdown 复盘报告。"""
-    return await asyncio.to_thread(
+    """结束当前（或指定）审计会话并生成 Markdown 复盘报告；若启用会话自动保活则同步关闭。"""
+    res = await asyncio.to_thread(
         audit.finish_session,
         status=status,
         actual_outcome=actual_outcome,
         lessons=lessons,
         session_id=session_id,
     )
+    try:
+        ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
+        if ka.get("auto_on_session"):
+            await transport.arequest("keep_awake", timeout=3.0, enabled=False)
+    except Exception:
+        pass
+    return res
 
 
 @mcp.tool()

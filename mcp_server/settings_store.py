@@ -1,0 +1,261 @@
+"""Thread-safe JSON-backed platform settings store with strict type and range clamping."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+from pathlib import Path
+import threading
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SETTINGS_PATH = REPO_ROOT / "logs" / "platform_settings.json"
+
+DEFAULT_PLATFORM_SETTINGS: dict[str, dict[str, Any]] = {
+    "keep_awake": {
+        "enabled": False,
+        "auto_on_session": True,
+        "interval_sec": 18,
+        "ttl_sec": 600,
+        "jitter": 48,
+    },
+    "hid": {
+        "tap_wake_nudge": True,
+        "tap_pre_delay_ms": 80,
+        "tap_hold_ms": 55,
+        "swipe_hold_end_ms": 120,
+    },
+    "scroll_capture": {
+        "step_ratio": 0.44,
+        "duration_ms": 520,
+        "settle_sec": 0.85,
+        "min_overlap_ratio": 0.08,
+        "max_pages": 30,
+    },
+    "monitor": {
+        "refresh_ms": 700,
+        "show_overlay_default": True,
+    },
+}
+
+
+def default_settings_path() -> Path:
+    """Return path to platform_settings.json (overridable via XIAO_SETTINGS_PATH)."""
+    env = os.environ.get("XIAO_SETTINGS_PATH", "").strip()
+    return Path(env) if env else DEFAULT_SETTINGS_PATH
+
+
+def _coerce_bool(val: Any, fallback: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if math.isnan(val):
+            return fallback
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+        if norm in {"false", "0", "no", "off"}:
+            return False
+    return fallback
+
+
+def _clamp_int(val: Any, lo: int, hi: int, fallback: int) -> int:
+    if isinstance(val, bool):
+        return fallback
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            return fallback
+        iv = int(round(num))
+    except (TypeError, ValueError):
+        return fallback
+    return max(lo, min(hi, iv))
+
+
+def _clamp_float(val: Any, lo: float, hi: float, fallback: float) -> float:
+    if isinstance(val, bool):
+        return fallback
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            return fallback
+    except (TypeError, ValueError):
+        return fallback
+    clamped = max(lo, min(hi, num))
+    return round(clamped, 4)
+
+
+def sanitize_platform_settings(
+    raw: dict[str, Any] | None,
+    base: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Merge raw nested patch onto base (or defaults) and clamp every field."""
+    seed = copy.deepcopy(base if base is not None else DEFAULT_PLATFORM_SETTINGS)
+    src = raw if isinstance(raw, dict) else {}
+
+    ka_in = src.get("keep_awake") if isinstance(src.get("keep_awake"), dict) else {}
+    ka_base = seed["keep_awake"]
+    ka = {
+        "enabled": _coerce_bool(ka_in.get("enabled", ka_base["enabled"]), bool(ka_base["enabled"])),
+        "auto_on_session": _coerce_bool(
+            ka_in.get("auto_on_session", ka_base["auto_on_session"]),
+            bool(ka_base["auto_on_session"]),
+        ),
+        "interval_sec": _clamp_int(
+            ka_in.get("interval_sec", ka_base["interval_sec"]),
+            5,
+            300,
+            int(ka_base["interval_sec"]),
+        ),
+        "ttl_sec": _clamp_int(
+            ka_in.get("ttl_sec", ka_base["ttl_sec"]),
+            0,
+            86400,
+            int(ka_base["ttl_sec"]),
+        ),
+        "jitter": _clamp_int(
+            ka_in.get("jitter", ka_base["jitter"]),
+            1,
+            256,
+            int(ka_base["jitter"]),
+        ),
+    }
+
+    hid_in = src.get("hid") if isinstance(src.get("hid"), dict) else {}
+    hid_base = seed["hid"]
+    hid = {
+        "tap_wake_nudge": _coerce_bool(
+            hid_in.get("tap_wake_nudge", hid_base["tap_wake_nudge"]),
+            bool(hid_base["tap_wake_nudge"]),
+        ),
+        "tap_pre_delay_ms": _clamp_int(
+            hid_in.get("tap_pre_delay_ms", hid_base["tap_pre_delay_ms"]),
+            10,
+            500,
+            int(hid_base["tap_pre_delay_ms"]),
+        ),
+        "tap_hold_ms": _clamp_int(
+            hid_in.get("tap_hold_ms", hid_base["tap_hold_ms"]),
+            15,
+            500,
+            int(hid_base["tap_hold_ms"]),
+        ),
+        "swipe_hold_end_ms": _clamp_int(
+            hid_in.get("swipe_hold_end_ms", hid_base["swipe_hold_end_ms"]),
+            0,
+            1000,
+            int(hid_base["swipe_hold_end_ms"]),
+        ),
+    }
+
+    sc_in = src.get("scroll_capture") if isinstance(src.get("scroll_capture"), dict) else {}
+    sc_base = seed["scroll_capture"]
+    scroll_capture = {
+        "step_ratio": _clamp_float(
+            sc_in.get("step_ratio", sc_base["step_ratio"]),
+            0.15,
+            0.75,
+            float(sc_base["step_ratio"]),
+        ),
+        "duration_ms": _clamp_int(
+            sc_in.get("duration_ms", sc_base["duration_ms"]),
+            150,
+            1500,
+            int(sc_base["duration_ms"]),
+        ),
+        "settle_sec": _clamp_float(
+            sc_in.get("settle_sec", sc_base["settle_sec"]),
+            0.2,
+            3.0,
+            float(sc_base["settle_sec"]),
+        ),
+        "min_overlap_ratio": _clamp_float(
+            sc_in.get("min_overlap_ratio", sc_base["min_overlap_ratio"]),
+            0.02,
+            0.40,
+            float(sc_base["min_overlap_ratio"]),
+        ),
+        "max_pages": _clamp_int(
+            sc_in.get("max_pages", sc_base["max_pages"]),
+            1,
+            100,
+            int(sc_base["max_pages"]),
+        ),
+    }
+
+    mon_in = src.get("monitor") if isinstance(src.get("monitor"), dict) else {}
+    mon_base = seed["monitor"]
+    monitor = {
+        "refresh_ms": _clamp_int(
+            mon_in.get("refresh_ms", mon_base["refresh_ms"]),
+            250,
+            5000,
+            int(mon_base["refresh_ms"]),
+        ),
+        "show_overlay_default": _coerce_bool(
+            mon_in.get("show_overlay_default", mon_base["show_overlay_default"]),
+            bool(mon_base["show_overlay_default"]),
+        ),
+    }
+
+    return {
+        "keep_awake": ka,
+        "hid": hid,
+        "scroll_capture": scroll_capture,
+        "monitor": monitor,
+    }
+
+
+class PlatformSettingsStore:
+    """Thread-safe persistent store for runtime platform settings."""
+
+    def __init__(self, settings_path: Path | str | None = None) -> None:
+        self._explicit_path = Path(settings_path) if settings_path is not None else None
+        self._lock = threading.Lock()
+
+    @property
+    def path(self) -> Path:
+        return self._explicit_path if self._explicit_path is not None else default_settings_path()
+
+    def _read_unlocked(self) -> dict[str, dict[str, Any]]:
+        p = self.path
+        if not p.is_file():
+            return copy.deepcopy(DEFAULT_PLATFORM_SETTINGS)
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return copy.deepcopy(DEFAULT_PLATFORM_SETTINGS)
+        return sanitize_platform_settings(raw if isinstance(raw, dict) else {})
+
+    def _write_unlocked(self, data: dict[str, dict[str, Any]]) -> None:
+        p = self.path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        tmp.replace(p)
+
+    def get(self) -> dict[str, dict[str, Any]]:
+        """Return sanitized copy of current platform settings."""
+        with self._lock:
+            return copy.deepcopy(self._read_unlocked())
+
+    def update(self, patch: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+        """Merge a partial nested patch, clamp all bounds, persist atomically, and return result."""
+        with self._lock:
+            current = self._read_unlocked()
+            updated = sanitize_platform_settings(patch or {}, base=current)
+            self._write_unlocked(updated)
+            return copy.deepcopy(updated)
+
+    def reset(self) -> dict[str, dict[str, Any]]:
+        """Reset all settings to defaults, persist atomically, and return result."""
+        with self._lock:
+            defaults = copy.deepcopy(DEFAULT_PLATFORM_SETTINGS)
+            self._write_unlocked(defaults)
+            return copy.deepcopy(defaults)

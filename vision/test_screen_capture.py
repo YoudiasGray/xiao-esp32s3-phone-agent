@@ -29,6 +29,7 @@ except ImportError:
     HAS_PYSIDE6 = False
 
 from vision import monitor_server
+from mcp_server.settings_store import PlatformSettingsStore
 from vision.headless_airplay import build_uxplay_command
 from vision.monitor_server import is_loopback_address, start_monitor_thread
 from vision.screen_capture import (
@@ -410,6 +411,204 @@ class ScreenCaptureTests(unittest.TestCase):
             self.assertGreaterEqual(backtrack_pages[0]["overlap_ratio"], 0.08)
             for p in pages:
                 self.assertTrue((batch_dir / p["filename"]).is_file())
+
+    def test_platform_settings_store_clamp_persist_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "platform_settings.json"
+            store = PlatformSettingsStore(settings_path=cfg_path)
+
+            defaults = store.get()
+            self.assertFalse(defaults["keep_awake"]["enabled"])
+            self.assertTrue(defaults["keep_awake"]["auto_on_session"])
+            self.assertEqual(defaults["keep_awake"]["interval_sec"], 18)
+            self.assertEqual(defaults["hid"]["swipe_hold_end_ms"], 120)
+            self.assertEqual(defaults["scroll_capture"]["max_pages"], 30)
+            self.assertEqual(defaults["monitor"]["refresh_ms"], 700)
+
+            updated = store.update(
+                {
+                    "keep_awake": {
+                        "enabled": "true",
+                        "auto_on_session": False,
+                        "interval_sec": 1,
+                        "ttl_sec": 999999,
+                        "jitter": 500,
+                    },
+                    "hid": {
+                        "tap_wake_nudge": False,
+                        "tap_pre_delay_ms": 999,
+                        "tap_hold_ms": 2,
+                        "swipe_hold_end_ms": -50,
+                    },
+                    "scroll_capture": {
+                        "step_ratio": 0.99,
+                        "duration_ms": 50,
+                        "settle_sec": 9.5,
+                        "min_overlap_ratio": 0.001,
+                        "max_pages": 500,
+                    },
+                    "monitor": {
+                        "refresh_ms": 100,
+                        "show_overlay_default": False,
+                    },
+                }
+            )
+            self.assertTrue(cfg_path.is_file())
+            self.assertTrue(updated["keep_awake"]["enabled"])
+            self.assertFalse(updated["keep_awake"]["auto_on_session"])
+            self.assertEqual(updated["keep_awake"]["interval_sec"], 5)
+            self.assertEqual(updated["keep_awake"]["ttl_sec"], 86400)
+            self.assertEqual(updated["keep_awake"]["jitter"], 256)
+
+            self.assertFalse(updated["hid"]["tap_wake_nudge"])
+            self.assertEqual(updated["hid"]["tap_pre_delay_ms"], 500)
+            self.assertEqual(updated["hid"]["tap_hold_ms"], 15)
+            self.assertEqual(updated["hid"]["swipe_hold_end_ms"], 0)
+
+            self.assertEqual(updated["scroll_capture"]["step_ratio"], 0.75)
+            self.assertEqual(updated["scroll_capture"]["duration_ms"], 150)
+            self.assertEqual(updated["scroll_capture"]["settle_sec"], 3.0)
+            self.assertEqual(updated["scroll_capture"]["min_overlap_ratio"], 0.02)
+            self.assertEqual(updated["scroll_capture"]["max_pages"], 100)
+
+            self.assertEqual(updated["monitor"]["refresh_ms"], 250)
+            self.assertFalse(updated["monitor"]["show_overlay_default"])
+
+            # Re-open from disk to confirm persistence
+            store2 = PlatformSettingsStore(settings_path=cfg_path)
+            self.assertEqual(store2.get(), updated)
+
+            reset_cfg = store2.reset()
+            self.assertEqual(reset_cfg, defaults)
+            self.assertEqual(store.get(), defaults)
+
+    def test_monitor_settings_page_and_api_localhost_only(self) -> None:
+        def _req(port: int, method: str, path: str, headers=None, body: bytes | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        sync_calls: list[dict] = []
+
+        def _fake_apply(payload: dict) -> dict:
+            sync_calls.append(payload)
+            return {"ok": True, "synced": True}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            srv = start_monitor_thread(
+                host="127.0.0.1",
+                port=0,
+                live_dir=tmp / "live",
+                log_dir=tmp / "logs",
+                token="cfg-secret",
+                lan_enabled=True,
+                settings_path=tmp / "platform_settings.json",
+                apply_device_fn=_fake_apply,
+            )
+            port = srv.server_address[1]
+            try:
+                # 1. Localhost GET /settings & GET /api/settings & GET /api/latest
+                st, _, html_body = _req(port, "GET", "/settings")
+                self.assertEqual(st, 200)
+                self.assertIn("平台设置", html_body.decode("utf-8"))
+
+                st, _, raw = _req(port, "GET", "/api/settings")
+                self.assertEqual(st, 200)
+                s_data = json.loads(raw)
+                self.assertTrue(s_data["ok"])
+                self.assertEqual(s_data["settings"]["keep_awake"]["interval_sec"], 18)
+
+                st, _, latest_raw = _req(port, "GET", "/api/latest")
+                self.assertEqual(st, 200)
+                self.assertIn("settings", json.loads(latest_raw))
+
+                # 2. Localhost POST /api/settings with apply_to_device=True
+                patch_body = json.dumps(
+                    {
+                        "apply_to_device": True,
+                        "settings": {
+                            "keep_awake": {"interval_sec": 25},
+                            "hid": {"swipe_hold_end_ms": 180},
+                            "monitor": {"refresh_ms": 900},
+                        },
+                    }
+                ).encode("utf-8")
+                st, _, raw = _req(
+                    port,
+                    "POST",
+                    "/api/settings",
+                    headers={"Content-Type": "application/json"},
+                    body=patch_body,
+                )
+                self.assertEqual(st, 200)
+                resp_json = json.loads(raw)
+                self.assertEqual(resp_json["settings"]["keep_awake"]["interval_sec"], 25)
+                self.assertEqual(resp_json["settings"]["hid"]["swipe_hold_end_ms"], 180)
+                self.assertEqual(resp_json["settings"]["monitor"]["refresh_ms"], 900)
+                self.assertTrue(resp_json["device_sync"]["ok"])
+                self.assertEqual(len(sync_calls), 1)
+
+                # 3. Localhost POST /api/keep_awake
+                st, _, raw = _req(
+                    port,
+                    "POST",
+                    "/api/keep_awake",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enabled": True, "jitter": 64}).encode("utf-8"),
+                )
+                self.assertEqual(st, 200)
+                ka_resp = json.loads(raw)
+                self.assertTrue(ka_resp["keep_awake"]["enabled"])
+                self.assertEqual(ka_resp["keep_awake"]["jitter"], 64)
+                self.assertEqual(len(sync_calls), 2)
+
+                # 4. Simulated LAN client: GET /api/settings allowed with token, POST blocked with 403 localhost_only
+                with mock.patch.object(monitor_server, "is_loopback_address", return_value=False):
+                    st, _, _ = _req(port, "GET", "/settings")
+                    self.assertEqual(st, 401)
+                    st, _, _ = _req(
+                        port, "GET", "/api/settings", headers={"X-Monitor-Token": "cfg-secret"}
+                    )
+                    self.assertEqual(st, 200)
+
+                    st, _, raw = _req(
+                        port,
+                        "POST",
+                        "/api/settings",
+                        headers={"Content-Type": "application/json", "X-Monitor-Token": "cfg-secret"},
+                        body=b'{"reset":true}',
+                    )
+                    self.assertEqual(st, 403)
+                    self.assertEqual(json.loads(raw)["error"], "localhost_only")
+
+                    st, _, raw = _req(
+                        port,
+                        "POST",
+                        "/api/keep_awake",
+                        headers={"Content-Type": "application/json", "X-Monitor-Token": "cfg-secret"},
+                        body=b'{"enabled":false}',
+                    )
+                    self.assertEqual(st, 403)
+                    self.assertEqual(json.loads(raw)["error"], "localhost_only")
+
+                # 5. Localhost reset restores defaults
+                st, _, raw = _req(
+                    port,
+                    "POST",
+                    "/api/settings",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"reset":true}',
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["settings"]["keep_awake"]["interval_sec"], 18)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

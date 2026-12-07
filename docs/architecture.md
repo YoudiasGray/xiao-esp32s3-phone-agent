@@ -39,7 +39,10 @@ flowchart LR
 - **15 槽位独立 BLE 身份（`Slot 1 ~ 15`）与物理按键切换**：基于芯片 base eFuse MAC 为每个槽位派生独立的随机静态 BLE MAC（高位 `0xC0`）及设备名 `XIAO-HID-S1..S15`（NimBLE 同步调大至 `MAX_BONDS=16`、`MAX_CCCDS=64`），避免多台手机抢连同一蓝牙广播；支持板载 `BOOT (GPIO0)` 短按连切槽位与长按 4 秒清绑定。
 - **BLE 复合 HID**：
   - Report ID 1：8 字节标准 Boot Keyboard + 1 字节 LED Output，支持 `CMD/CTRL/ALT/SHIFT` 组合键与全键盘控制。
-  - Report ID 2：6 字节 **绝对坐标鼠标**（`X/Y: 0..32767`、滚轮、3 按键），严格遵守 iOS `AssistiveTouch` “先移动 → 延时 → 按下/抬起” 分包时序：`tap` 支持默认启用的 `wake_nudge`（先发送 `±64` 原始坐标微扰动并等待 `45 ms` 唤醒游标，再回到目标点静置 `pre_delay_ms=80 ms` 后按下 `hold_ms=55 ms`）；`swipe` 支持末端按住停顿 `hold_end_ms`（默认 `120 ms`）以消除 iOS 惯性过冲，同时向下兼容相对 `mouse_move`。
+  - Report ID 2：6 字节 **绝对坐标鼠标**（`X/Y: 0..32767`、滚轮、3 按键），严格遵守 iOS `AssistiveTouch` “先移动 → 延时 → 按下/抬起” 分包时序：`tap` 默认读取 NVS 可配置参数 `cfgTapWakeNudge`/`cfgTapPreDelayMs`/`cfgTapHoldMs`（缺省 `true / 80ms / 55ms`）；`swipe` 默认读取 NVS `cfgSwipeHoldEndMs`（缺省 `120ms`）在抬手前按住防惯性过冲，同时向下兼容相对 `mouse_move`。
+- **固件防锁屏保活（`tickKeepAwake`）**：
+  - 所有真实 HID 手势均刷新 `lastHidActivityMs`；开机默认关闭 `keepAwakeEnabled` 以保证安全。
+  - 仅在 `keepAwakeEnabled && bleConnected && bleEncrypted && currentMouseButtons == 0` 时工作：达到 `ttl_sec` 自动关闭，否则每隔 `interval_sec`（`5..300s`）向相反方向微幅抖动 `±jitter`（`1..256` 原始单位），并可通过串口/BLE/HTTP（`POST /api/keep_awake`、`POST /api/hid/config`）与板端 Web UI 配置。
 - **BLE 广播看门狗 & Wi-Fi 状态机**：
   - 断连立即重启广播，主循环每 5s 自检确保广播不掉线。
   - STA 尝试连路由器采用 3 次断开 / 12s 退避保护，失败后自动拉起无冲突网段的兜底 SoftAP（`192.168.144.1/24`）并每 60s 低频后台重连一次。
@@ -52,9 +55,11 @@ flowchart LR
   - **自动触底停机**：连续帧中间带平均绝对差 `<= bottom_diff_threshold` 或归一化相关性 `>= 0.995` 时立即判定触底停机。
   - **重叠率校验与过冲回拉**：通过 `cv2.matchTemplate` 匹配上一帧底部窄带与下一帧上部区域，若重叠率低于 `min_overlap_ratio`（默认 `0.08`）且在 `max_backtracks` 配额内，自动执行一次温和反向回拉滑动并补拍一帧，输出不可变的 `logs/captures/<batch_id>/page_XXX.png` 与结构化 `manifest.json`。
 
-### 2.3 MCP 接口层（`mcp_server/`）
-- 使用官方 Python `mcp` SDK（兼容 v1 `FastMCP` 与 v2 `MCPServer`）通过 stdio 暴露 23 个工具和标准工作流 Prompt。
+### 2.3 MCP 接口层与平台设置中心（`mcp_server/` + `vision/monitor_server.py`）
+- 使用官方 Python `mcp` SDK（兼容 v1 `FastMCP` 与 v2 `MCPServer`）通过 stdio 暴露 26 个工具和标准工作流 Prompt。
 - `capture_screen` 在一次工具调用中同时返回元信息 JSON 与 PNG `Image` 内容块，降低大模型往返开销；`scroll_capture_series` 将整套长列表分页抓拍与过冲校验封装为单次原子工具调用。
+- **线程安全平台设置中心（`mcp_server/settings_store.py`）**：通过 `PlatformSettingsStore` 将 `keep_awake`、`hid`、`scroll_capture`、`monitor` 4 组运行参数持久化至 `logs/platform_settings.json`（已写入 `.gitignore`），带严格类型与范围钳位。`phone_tap`、`phone_swipe`、`scroll_capture_series` 缺省自动读取该配置，且当 `keep_awake.auto_on_session=true` 时在 `session_start`/`session_finish` 自动启停板端保活。
+- **监控台与专用设置页（`GET /settings`）**：`vision/monitor_server.py` 提供 `/` 监控审计台与 `/settings` 暗色配置页，并在 `POST /api/settings`、`POST /api/keep_awake` 严格强制本机回环校验（非本机返回 `403 localhost_only`）。
 
 ### 2.4 自学习记忆层（`mcp_server/playbook_store.py` + `playbooks/`）
 - **三级分层存储（`builtin` < `plugin` < `local`）**：

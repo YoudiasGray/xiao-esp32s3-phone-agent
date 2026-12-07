@@ -78,6 +78,20 @@ static String cfgSlotNames[MAX_BLE_SLOTS + 1];
 static String cfgWifiSsid = "";
 static String cfgWifiPass = "";
 static String cfgApiToken = "";
+static bool cfgTapWakeNudge = true;
+static uint16_t cfgTapPreDelayMs = 80;
+static uint16_t cfgTapHoldMs = 55;
+static uint16_t cfgSwipeHoldEndMs = 120;
+
+// Keep-Awake state (always boots disabled for safety)
+static bool keepAwakeEnabled = false;
+static uint16_t keepAwakeIntervalSec = 18;
+static uint32_t keepAwakeTtlSec = 600;
+static uint16_t keepAwakeJitter = 48;
+static uint32_t keepAwakeStartMs = 0;
+static uint32_t keepAwakePulseCount = 0;
+static bool keepAwakePulseDir = false;
+static uint32_t lastHidActivityMs = 0;
 
 // Runtime state
 static bool bootLastSample = false;
@@ -208,6 +222,31 @@ static void loadConfig() {
     cfgWifiSsid = prefs.getString("wifi_ssid", "");
     cfgWifiPass = prefs.getString("wifi_pass", "");
     cfgApiToken = prefs.getString("api_token", "");
+    keepAwakeEnabled = false;
+    keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 18), 5, 300));
+    keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 600), 0, 86400));
+    keepAwakeJitter = static_cast<uint16_t>(constrain(prefs.getUShort("ka_jit", 48), 1, 256));
+    cfgTapWakeNudge = prefs.getBool("hid_nudge", true);
+    cfgTapPreDelayMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_pre", 80), 10, 500));
+    cfgTapHoldMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_hold", 55), 15, 500));
+    cfgSwipeHoldEndMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_swend", 120), 0, 1000));
+    prefs.end();
+}
+
+static void saveKeepAwakePrefs() {
+    prefs.begin("xiao_cfg", false);
+    prefs.putUShort("ka_int", keepAwakeIntervalSec);
+    prefs.putUInt("ka_ttl", keepAwakeTtlSec);
+    prefs.putUShort("ka_jit", keepAwakeJitter);
+    prefs.end();
+}
+
+static void saveHidDefaultPrefs() {
+    prefs.begin("xiao_cfg", false);
+    prefs.putBool("hid_nudge", cfgTapWakeNudge);
+    prefs.putUShort("hid_pre", cfgTapPreDelayMs);
+    prefs.putUShort("hid_hold", cfgTapHoldMs);
+    prefs.putUShort("hid_swend", cfgSwipeHoldEndMs);
     prefs.end();
 }
 
@@ -639,6 +678,21 @@ static void populateBleStatus(JsonDocument& resp) {
     resp["hid_pointer_mode"] = "absolute";
     resp["abs_x"] = roundf((static_cast<float>(currentAbsX) / ABS_MAX) * 10000.0f) / 10000.0f;
     resp["abs_y"] = roundf((static_cast<float>(currentAbsY) / ABS_MAX) * 10000.0f) / 10000.0f;
+    resp["keep_awake_enabled"] = keepAwakeEnabled;
+    resp["keep_awake_interval_sec"] = keepAwakeIntervalSec;
+    resp["keep_awake_ttl_sec"] = keepAwakeTtlSec;
+    resp["keep_awake_jitter"] = keepAwakeJitter;
+    resp["keep_awake_pulses"] = keepAwakePulseCount;
+    uint32_t kaRemaining = 0;
+    if (keepAwakeEnabled && keepAwakeTtlSec > 0) {
+        uint32_t elapsedSec = (millis() - keepAwakeStartMs) / 1000UL;
+        kaRemaining = (elapsedSec < keepAwakeTtlSec) ? (keepAwakeTtlSec - elapsedSec) : 0;
+    }
+    resp["keep_awake_remaining_sec"] = kaRemaining;
+    resp["hid_tap_wake_nudge"] = cfgTapWakeNudge;
+    resp["hid_tap_pre_delay_ms"] = cfgTapPreDelayMs;
+    resp["hid_tap_hold_ms"] = cfgTapHoldMs;
+    resp["hid_swipe_hold_end_ms"] = cfgSwipeHoldEndMs;
 }
 
 static void populateSlots(JsonDocument& resp) {
@@ -686,7 +740,32 @@ static void scheduleRestart() {
     restartAtMs = millis() + 350;
 }
 
-static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
+static void tickKeepAwake() {
+    if (!keepAwakeEnabled || !bleConnected || !bleEncrypted || currentMouseButtons != 0 || !inputMouse) {
+        return;
+    }
+    uint32_t now = millis();
+    if (keepAwakeTtlSec > 0 && (now - keepAwakeStartMs) >= (keepAwakeTtlSec * 1000UL)) {
+        keepAwakeEnabled = false;
+        keepAwakeStartMs = 0;
+        return;
+    }
+    if ((now - lastHidActivityMs) >= (static_cast<uint32_t>(keepAwakeIntervalSec) * 1000UL)) {
+        int32_t step = keepAwakePulseDir
+            ? static_cast<int32_t>(keepAwakeJitter)
+            : -static_cast<int32_t>(keepAwakeJitter);
+        int32_t nx = currentAbsX + step;
+        if (nx > ABS_MAX || nx < 0) {
+            nx = constrain(currentAbsX - step, 0, ABS_MAX);
+        }
+        keepAwakePulseDir = !keepAwakePulseDir;
+        sendAbsMouseReport(currentMouseButtons, nx, currentAbsY, 0);
+        lastHidActivityMs = now;
+        ++keepAwakePulseCount;
+    }
+}
+
+static bool executeHidSingleImpl(JsonVariantConst req, JsonObject resp) {
     const char* cmd = req["cmd"] | "";
     if (strcmp(cmd, "mouse_goto") == 0 || strcmp(cmd, "tap") == 0 || strcmp(cmd, "long_press") == 0) {
         if (!req["x"].is<double>() || !req["y"].is<double>()) {
@@ -727,9 +806,15 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         int32_t ty = normToAbs(y);
         uint8_t btn = parseMouseButton(req["button"] | "left");
         int count = constrain(static_cast<int>(req["count"] | 1), 1, 5);
-        bool wakeNudge = req["wake_nudge"] | true;
-        int32_t preDelayMs = constrain(static_cast<int32_t>(req["pre_delay_ms"] | 80), 10, 500);
-        int32_t holdMs = constrain(static_cast<int32_t>(req["hold_ms"] | 55), 15, 500);
+        bool wakeNudge = req["wake_nudge"].is<bool>() ? req["wake_nudge"].as<bool>() : cfgTapWakeNudge;
+        int32_t preDelayMs = constrain(
+            static_cast<int32_t>(req["pre_delay_ms"] | static_cast<int32_t>(cfgTapPreDelayMs)),
+            10,
+            500);
+        int32_t holdMs = constrain(
+            static_cast<int32_t>(req["hold_ms"] | static_cast<int32_t>(cfgTapHoldMs)),
+            15,
+            500);
         // iOS AssistiveTouch ignores X/Y in reports that change button state and may
         // sleep/ignore a motionless report at the exact same coordinates:
         // optionally send a tiny +/-64 raw nudge first, then settle at (tx, ty) before pressing.
@@ -784,7 +869,10 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         int32_t ay2 = normToAbs(y2);
         uint8_t btn = parseMouseButton(req["button"] | "left");
         int32_t durationMs = constrain(static_cast<int32_t>(req["duration_ms"] | 350), 80, 3000);
-        int32_t holdEndMs = constrain(static_cast<int32_t>(req["hold_end_ms"] | 120), 0, 1000);
+        int32_t holdEndMs = constrain(
+            static_cast<int32_t>(req["hold_end_ms"] | static_cast<int32_t>(cfgSwipeHoldEndMs)),
+            0,
+            1000);
         uint8_t held = currentMouseButtons | btn;
         sendAbsMouseReport(currentMouseButtons, ax1, ay1, 0);
         delay(30);
@@ -913,6 +1001,14 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
     resp["ok"] = false;
     resp["error"] = "unknown_hid_cmd";
     return false;
+}
+
+static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
+    bool ok = executeHidSingleImpl(req, resp);
+    if (ok) {
+        lastHidActivityMs = millis();
+    }
+    return ok;
 }
 
 static String processCommandDoc(const JsonDocument& req) {
@@ -1097,6 +1193,68 @@ static String processCommandDoc(const JsonDocument& req) {
         saveStringPref("api_token", cfgApiToken);
         resp["ok"] = true;
         resp["token_required"] = cfgApiToken.length() > 0;
+    } else if (strcmp(cmd, "keep_awake") == 0) {
+        if (req["interval_sec"].is<int>() || req["interval_sec"].is<long>()) {
+            keepAwakeIntervalSec = static_cast<uint16_t>(
+                constrain(req["interval_sec"].as<int32_t>(), 5, 300));
+        }
+        if (req["ttl_sec"].is<int>() || req["ttl_sec"].is<long>()) {
+            keepAwakeTtlSec = static_cast<uint32_t>(
+                constrain(req["ttl_sec"].as<int32_t>(), 0, 86400));
+        }
+        if (req["jitter"].is<int>() || req["jitter"].is<long>()) {
+            keepAwakeJitter = static_cast<uint16_t>(
+                constrain(req["jitter"].as<int32_t>(), 1, 256));
+        }
+        if (req["enabled"].is<bool>()) {
+            bool en = req["enabled"].as<bool>();
+            keepAwakeEnabled = en;
+            if (en) {
+                keepAwakeStartMs = millis();
+                lastHidActivityMs = millis();
+            } else {
+                keepAwakeStartMs = 0;
+            }
+        }
+        bool persist = req["persist"] | false;
+        if (persist) {
+            saveKeepAwakePrefs();
+        }
+        resp["ok"] = true;
+        resp["persisted"] = persist;
+        resp["keep_awake_enabled"] = keepAwakeEnabled;
+        resp["keep_awake_interval_sec"] = keepAwakeIntervalSec;
+        resp["keep_awake_ttl_sec"] = keepAwakeTtlSec;
+        resp["keep_awake_jitter"] = keepAwakeJitter;
+        resp["keep_awake_pulses"] = keepAwakePulseCount;
+        uint32_t kaRemaining = 0;
+        if (keepAwakeEnabled && keepAwakeTtlSec > 0) {
+            uint32_t elapsedSec = (millis() - keepAwakeStartMs) / 1000UL;
+            kaRemaining = (elapsedSec < keepAwakeTtlSec) ? (keepAwakeTtlSec - elapsedSec) : 0;
+        }
+        resp["keep_awake_remaining_sec"] = kaRemaining;
+    } else if (strcmp(cmd, "hid_config_set") == 0) {
+        if (req["tap_wake_nudge"].is<bool>()) {
+            cfgTapWakeNudge = req["tap_wake_nudge"].as<bool>();
+        }
+        if (req["tap_pre_delay_ms"].is<int>() || req["tap_pre_delay_ms"].is<long>()) {
+            cfgTapPreDelayMs = static_cast<uint16_t>(
+                constrain(req["tap_pre_delay_ms"].as<int32_t>(), 10, 500));
+        }
+        if (req["tap_hold_ms"].is<int>() || req["tap_hold_ms"].is<long>()) {
+            cfgTapHoldMs = static_cast<uint16_t>(
+                constrain(req["tap_hold_ms"].as<int32_t>(), 15, 500));
+        }
+        if (req["swipe_hold_end_ms"].is<int>() || req["swipe_hold_end_ms"].is<long>()) {
+            cfgSwipeHoldEndMs = static_cast<uint16_t>(
+                constrain(req["swipe_hold_end_ms"].as<int32_t>(), 0, 1000));
+        }
+        saveHidDefaultPrefs();
+        resp["ok"] = true;
+        resp["hid_tap_wake_nudge"] = cfgTapWakeNudge;
+        resp["hid_tap_pre_delay_ms"] = cfgTapPreDelayMs;
+        resp["hid_tap_hold_ms"] = cfgTapHoldMs;
+        resp["hid_swipe_hold_end_ms"] = cfgSwipeHoldEndMs;
     } else if (strcmp(cmd, "hid_batch") == 0) {
         if (!req["steps"].is<JsonArrayConst>()) {
             resp["ok"] = false;
@@ -1230,6 +1388,8 @@ static void initHttpServer() {
     httpServer.on("/api/hid/key/text", HTTP_POST, []() { handleHttpCmdWithFixedOp("key_text"); });
     httpServer.on("/api/hid/key/tap", HTTP_POST, []() { handleHttpCmdWithFixedOp("key_tap"); });
     httpServer.on("/api/hid/batch", HTTP_POST, []() { handleHttpCmdWithFixedOp("hid_batch"); });
+    httpServer.on("/api/keep_awake", HTTP_POST, []() { handleHttpCmdWithFixedOp("keep_awake"); });
+    httpServer.on("/api/hid/config", HTTP_POST, []() { handleHttpCmdWithFixedOp("hid_config_set"); });
     httpServer.on("/api/cmd", HTTP_POST, []() {
         if (!checkHttpAuth()) return;
         if (!httpServer.hasArg("plain")) {
@@ -1322,6 +1482,7 @@ void setup() {
     esp_efuse_mac_get_default(baseEfuseMac);
     bleRxMutex = xSemaphoreCreateMutex();
     loadConfig();
+    lastHidActivityMs = millis();
 
     Serial.begin(115200);
     initBleStack();
@@ -1335,6 +1496,7 @@ void loop() {
     httpServer.handleClient();
     serviceWifiAndMdns();
     serviceBootButton();
+    tickKeepAwake();
 
     // Always-on BLE advertising watchdog
     if (!bleConnected && (millis() - lastBleWatchdogMs > 5000)) {
