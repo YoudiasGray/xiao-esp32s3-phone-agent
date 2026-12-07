@@ -22,6 +22,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
+from vision.recovery_guard import (  # noqa: E402
+    InterventionStore,
+    attempt_safe_airplay_reconnect,
+)
 from vision.screen_capture import (  # noqa: E402
     default_live_dir,
     find_latest_live_frame,
@@ -125,6 +129,16 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   .pill { font-size: .78rem; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid var(--border); color: var(--muted); }
   .pill.ok { color: var(--ok); border-color: #16a34a66; }
   .pill.warn { color: var(--warn); border-color: #f59e0b66; }
+  .pill.err { color: var(--err); border-color: #dc262666; }
+  button.ok { background: #15803d; border-color: #22c55e; }
+  button.danger { background: #991b1b; border-color: #dc2626; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 999; }
+  .modal-backdrop.show { display: flex; }
+  .modal { width: 100%; max-width: 500px; background: #111827; border: 2px solid #f59e0b; border-radius: 14px; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.65); display: grid; gap: 12px; }
+  .modal h3 { margin: 0; font-size: 1.08rem; color: #fbbf24; }
+  .modal p { margin: 0; font-size: .88rem; color: #e2e8f0; line-height: 1.55; }
+  .modal-meta { font-size: .8rem; color: #94a3b8; background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .nav { display: flex; gap: 6px; align-items: center; }
   .nav a { text-decoration: none; font-size: .82rem; padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); background: #0f172a; }
   .nav a.active { color: var(--text); border-color: var(--accent); background: #0ea5e922; }
@@ -162,12 +176,31 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="controls">
     <span id="liveBadge" class="pill">LIVE: 等待画面</span>
+    <span id="healthBadge" class="pill">重连状态：正常</span>
     <span id="keepAwakeBadge" class="pill" title="防锁屏保活状态">保活：关闭</span>
+    <button id="mirrorBtn" class="sec" onclick="triggerSafeMirror()" title="安全拉开控制中心镜像面板（不盲点）">拉开镜像面板</button>
     <button id="keepAwakeQuickBtn" class="sec" style="display:none" onclick="quickToggleKeepAwake()">开启保活</button>
     <button id="lanToggleBtn" class="sec" style="display:none" onclick="toggleLanAccess()">局域网访问：已关闭</button>
     <button id="pauseBtn" class="sec" onclick="togglePause()">暂停刷新</button>
     <button id="overlayBtn" class="sec" onclick="toggleOverlay()">隐藏操作标注</button>
     <button class="sec" onclick="refreshAll()">立即刷新</button>
+  </div>
+</div>
+
+<div id="interventionModal" class="modal-backdrop">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <h3 id="intTitle">等待人工确认</h3>
+      <span id="intTimer" class="pill warn">剩余 --s</span>
+    </div>
+    <p id="intDetail">检测到设备异常或等待操作确认。</p>
+    <div id="intMeta" class="modal-meta">步骤：-</div>
+    <div class="modal-actions">
+      <button class="ok" onclick="sendDecision('retry')">我已处理，继续执行</button>
+      <button class="sec" onclick="sendDecision('extend')">延长等待 +120s</button>
+      <button class="sec" onclick="sendDecision('hid_open_mirror')">拉开镜像面板 (不盲点)</button>
+      <button class="danger" onclick="sendDecision('abort')">立即中止任务</button>
+    </div>
   </div>
 </div>
 
@@ -211,6 +244,62 @@ let lanEnabled = false;
 let keepAwakeEnabled = false;
 let refreshMs = 700;
 let refreshTimer = null;
+let activeIntervention = null;
+
+function renderIntervention(inv, airplayHealth) {
+  const hBadge = $('healthBadge');
+  if (inv && inv.status === 'pending') {
+    hBadge.textContent = '状态：等待确认';
+    hBadge.className = 'pill warn';
+  } else if (airplayHealth && airplayHealth.status === 'live') {
+    hBadge.textContent = 'AirPlay：在线';
+    hBadge.className = 'pill ok';
+  } else if (airplayHealth && airplayHealth.status === 'stale') {
+    hBadge.textContent = 'AirPlay：画面停滞 (' + (airplayHealth.frame_age_sec ?? '-') + 's)';
+    hBadge.className = 'pill warn';
+  } else {
+    hBadge.textContent = 'AirPlay：未推流';
+    hBadge.className = 'pill';
+  }
+
+  activeIntervention = inv && inv.status === 'pending' ? inv : null;
+  const modal = $('interventionModal');
+  if (!activeIntervention) {
+    modal.className = 'modal-backdrop';
+    return;
+  }
+  modal.className = 'modal-backdrop show';
+  $('intTitle').textContent = activeIntervention.title || '等待人工确认';
+  $('intDetail').textContent = activeIntervention.detail || '';
+  $('intTimer').textContent = '剩余 ' + (activeIntervention.remaining_sec ?? 0) + 's';
+  $('intMeta').textContent =
+    `任务：${activeIntervention.task_name || '-'} ｜ 步骤：${activeIntervention.step_name || '-'} ｜ 类型：${activeIntervention.kind || '-'}`;
+}
+
+async function sendDecision(decision) {
+  if (!activeIntervention) return;
+  const r = await fetch('/api/intervention/decision', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: activeIntervention.id, decision, extend_sec: 120 }),
+  });
+  if (r.ok) {
+    await refreshAll();
+  }
+}
+
+async function triggerSafeMirror() {
+  const r = await fetch('/api/reconnect_airplay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const d = await r.json().catch(() => ({}));
+  const rc = d.reconnect || d;
+  $('latestBox').textContent =
+    `安全镜像检测：${rc.action_taken || '-'} (${rc.reason || rc.error || r.status})`;
+  await refreshAll();
+}
 
 function togglePause() {
   paused = !paused;
@@ -426,6 +515,7 @@ async function refreshAll() {
     $('latestBox').textContent = act.action
       ? `最近动作: [${act.ok ? 'OK' : 'FAIL'}] ${act.action} (${act.summary || ''}) @ ${act.timestamp || ''}`
       : '最近动作：暂无';
+    renderIntervention(latest.intervention, latest.airplay_health);
     fetchLiveFrame(latest);
     if (act.session_id && (!selectedSessionId || selectedSessionId === act.session_id)) {
       selectedSessionId = act.session_id;
@@ -478,7 +568,7 @@ SETTINGS_HTML = r"""<!DOCTYPE html>
   .desc { margin: 0; font-size: .8rem; color: var(--muted); line-height: 1.5; }
   label.field { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: .85rem; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 8px; }
   label.field span.hint { display: block; font-size: .74rem; color: var(--muted); }
-  input[type="number"] { width: 108px; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #020617; color: var(--text); font: inherit; }
+  input[type="number"], input[type="text"] { width: 132px; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #020617; color: var(--text); font: inherit; }
   input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   button { background: #1d4ed8; color: #fff; border: 1px solid #3b82f6; border-radius: 8px; padding: 8px 14px; cursor: pointer; font: inherit; font-size: .86rem; font-weight: 500; }
@@ -596,6 +686,58 @@ SETTINGS_HTML = r"""<!DOCTYPE html>
         <input id="mon_show_overlay_default" type="checkbox">
       </label>
     </div>
+
+    <div class="card">
+      <h2>5. 连接恢复、安全重连与超时保护</h2>
+      <p class="desc">自动看门狗与确定性超时；开启目标校验后若无法确认投屏目标绝不盲点（「可以不做，不能做错」）。</p>
+      <label class="field">
+        <div>UxPlay 异常自动重启<span class="hint">AirPlay 接收进程退出时按退避拉起</span></div>
+        <input id="rec_uxplay_auto_restart" type="checkbox">
+      </label>
+      <label class="field">
+        <div>5分钟最大重启次数<span class="hint">范围 1 .. 20</span></div>
+        <input id="rec_uxplay_max_restarts" type="number" min="1" max="20" step="1">
+      </label>
+      <label class="field">
+        <div>画面停滞判定阈值 (秒)<span class="hint">范围 5 .. 120</span></div>
+        <input id="rec_stale_frame_timeout_sec" type="number" min="5" max="120" step="1">
+      </label>
+      <label class="field">
+        <div>单步超时上限 (秒)<span class="hint">范围 10 .. 300</span></div>
+        <input id="rec_step_timeout_sec" type="number" min="10" max="300" step="5">
+      </label>
+      <label class="field">
+        <div>单任务总超时上限 (秒)<span class="hint">范围 30 .. 3600</span></div>
+        <input id="rec_task_timeout_sec" type="number" min="30" max="3600" step="10">
+      </label>
+      <label class="field">
+        <div>断连弹窗等待上限 (秒)<span class="hint">范围 15 .. 900</span></div>
+        <input id="rec_recovery_wait_timeout_sec" type="number" min="15" max="900" step="5">
+      </label>
+      <label class="field">
+        <div>允许 BLE 自动重连镜像<span class="hint">断流时下拉控制中心打开镜像选择器</span></div>
+        <input id="rec_auto_hid_reconnect_airplay" type="checkbox">
+      </label>
+      <label class="field">
+        <div>严格校验投屏目标（不盲点）<span class="hint">无视觉/OCR确认目标时仅打开选择器拒绝盲点</span></div>
+        <input id="rec_require_target_verification" type="checkbox">
+      </label>
+      <label class="field">
+        <div>目标 AirPlay 设备名<span class="hint">如 XIAO-Phone-Agent</span></div>
+        <input id="rec_airplay_target_name" type="text" maxlength="64">
+      </label>
+      <label class="field">
+        <div>控制中心下拉起点 X<span class="hint">范围 0.50 .. 0.98</span></div>
+        <input id="rec_cc_swipe_start_x" type="number" min="0.50" max="0.98" step="0.01">
+      </label>
+      <label class="field">
+        <div>控制中心镜像按钮 X / Y<span class="hint">范围 X(0.05..0.95) / Y(0.10..0.90)</span></div>
+        <div style="display:flex;gap:6px">
+          <input id="rec_cc_mirror_x" type="number" min="0.05" max="0.95" step="0.01" style="width:68px">
+          <input id="rec_cc_mirror_y" type="number" min="0.10" max="0.90" step="0.01" style="width:68px">
+        </div>
+      </label>
+    </div>
   </div>
 
   <div class="card">
@@ -646,6 +788,20 @@ function applyToForm(data) {
   $('mon_refresh_ms').value = mon.refresh_ms ?? 700;
   $('mon_show_overlay_default').checked = !!mon.show_overlay_default;
 
+  const rec = s.recovery || {};
+  $('rec_uxplay_auto_restart').checked = rec.uxplay_auto_restart !== false;
+  $('rec_uxplay_max_restarts').value = rec.uxplay_max_restarts ?? 5;
+  $('rec_stale_frame_timeout_sec').value = rec.stale_frame_timeout_sec ?? 15;
+  $('rec_step_timeout_sec').value = rec.step_timeout_sec ?? 45;
+  $('rec_task_timeout_sec').value = rec.task_timeout_sec ?? 300;
+  $('rec_recovery_wait_timeout_sec').value = rec.recovery_wait_timeout_sec ?? 120;
+  $('rec_auto_hid_reconnect_airplay').checked = !!rec.auto_hid_reconnect_airplay;
+  $('rec_require_target_verification').checked = rec.require_target_verification !== false;
+  $('rec_airplay_target_name').value = rec.airplay_target_name ?? 'XIAO-Phone-Agent';
+  $('rec_cc_swipe_start_x').value = rec.cc_swipe_start_x ?? 0.85;
+  $('rec_cc_mirror_x').value = rec.cc_mirror_x ?? 0.38;
+  $('rec_cc_mirror_y').value = rec.cc_mirror_y ?? 0.43;
+
   isLocalhost = !!m.is_localhost;
   canServeLan = !!m.can_serve_lan;
   $('lanRow').style.display = canServeLan ? 'flex' : 'none';
@@ -687,6 +843,20 @@ function collectPayload(applyToDevice) {
       monitor: {
         refresh_ms: Number($('mon_refresh_ms').value),
         show_overlay_default: $('mon_show_overlay_default').checked,
+      },
+      recovery: {
+        uxplay_auto_restart: $('rec_uxplay_auto_restart').checked,
+        uxplay_max_restarts: Number($('rec_uxplay_max_restarts').value),
+        stale_frame_timeout_sec: Number($('rec_stale_frame_timeout_sec').value),
+        step_timeout_sec: Number($('rec_step_timeout_sec').value),
+        task_timeout_sec: Number($('rec_task_timeout_sec').value),
+        recovery_wait_timeout_sec: Number($('rec_recovery_wait_timeout_sec').value),
+        auto_hid_reconnect_airplay: $('rec_auto_hid_reconnect_airplay').checked,
+        require_target_verification: $('rec_require_target_verification').checked,
+        airplay_target_name: $('rec_airplay_target_name').value,
+        cc_swipe_start_x: Number($('rec_cc_swipe_start_x').value),
+        cc_mirror_x: Number($('rec_cc_mirror_x').value),
+        cc_mirror_y: Number($('rec_cc_mirror_y').value),
       },
     },
   };
@@ -808,6 +978,25 @@ def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def _default_safe_reconnect(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run attempt_safe_airplay_reconnect over XiaoTransport."""
+    try:
+        from mcp_server.transport import XiaoTransport
+
+        rec_cfg = dict(payload.get("recovery") or {})
+        rec_cfg["auto_hid_reconnect_airplay"] = True
+        live_dir = Path(str(payload.get("live_dir")))
+        res = attempt_safe_airplay_reconnect(
+            XiaoTransport(),
+            live_dir,
+            rec_cfg,
+            open_picker_even_if_blind=True,
+        )
+        return res.to_dict()
+    except Exception as exc:
+        return {"ok": False, "stage": "exception", "reason": str(exc), "action_taken": "none"}
+
+
 class _MonitorState:
     def __init__(
         self,
@@ -818,10 +1007,13 @@ class _MonitorState:
         lan_enabled: bool | None = None,
         settings_path: Path | str | None = None,
         apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        health_provider: Callable[[], dict[str, Any]] | None = None,
+        reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.live_dir = Path(live_dir) if live_dir is not None else default_live_dir()
         self.audit = AuditLogger(log_dir=log_dir)
+        self.intervention_store = InterventionStore(log_dir=self.audit.sessions_dir.parent)
         resolved_settings = settings_path
         if (
             resolved_settings is None
@@ -831,10 +1023,45 @@ class _MonitorState:
             resolved_settings = Path(log_dir) / "platform_settings.json"
         self.settings_store = PlatformSettingsStore(settings_path=resolved_settings)
         self.apply_device_fn = apply_device_fn
+        self.health_provider = health_provider
+        self.reconnect_fn = reconnect_fn
         self.token = (token or "").strip()
         self.bind_host = bind_host
         self.can_serve_lan = not is_loopback_address(bind_host)
         self._lan_enabled = self.can_serve_lan if lan_enabled is None else bool(lan_enabled)
+
+    def build_health(self) -> dict[str, Any]:
+        settings = self.settings_store.get()
+        rec_cfg = settings.get("recovery", {})
+        stale_thresh = int(rec_cfg.get("stale_frame_timeout_sec", 15))
+        frame_path, age_sec = find_latest_live_frame(live_dir=self.live_dir)
+        if frame_path is None and age_sec is None:
+            airplay_status = "no_frames"
+        elif age_sec is not None and age_sec <= stale_thresh:
+            airplay_status = "live"
+        else:
+            airplay_status = "stale"
+        sup = self.health_provider() if self.health_provider is not None else {}
+        return {
+            "airplay": {
+                "status": airplay_status,
+                "frame_age_sec": age_sec,
+                "stale_threshold_sec": stale_thresh,
+                "supervisor": sup,
+            },
+            "intervention": self.intervention_store.get_active(),
+            "recovery_settings": rec_cfg,
+        }
+
+    def trigger_safe_reconnect(self) -> dict[str, Any]:
+        settings = self.settings_store.get()
+        payload = {"recovery": settings.get("recovery", {}), "live_dir": str(self.live_dir)}
+        fn = self.reconnect_fn or _default_safe_reconnect
+        try:
+            res = fn(payload)
+            return res if isinstance(res, dict) else {"ok": bool(res)}
+        except Exception as exc:
+            return {"ok": False, "stage": "exception", "reason": str(exc), "action_taken": "none"}
 
     def is_lan_enabled(self) -> bool:
         with self._lock:
@@ -1037,10 +1264,20 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 self._send_bytes(200, ctype, frame_path.read_bytes(), extra_headers=cookie_headers)
                 return
 
+            if path == "/api/health":
+                health = state.build_health()
+                self._send_json(
+                    200,
+                    {"ok": True, **health, "monitor": self._monitor_info(is_local)},
+                    extra_headers=cookie_headers,
+                )
+                return
+
             if path == "/api/latest":
                 frame_path, age_sec = find_latest_live_frame(live_dir=state.live_dir)
                 latest_action = state.audit.get_latest_action()
                 sessions = state.audit.list_sessions(limit=1)
+                health = state.build_health()
                 self._send_json(
                     200,
                     {
@@ -1050,6 +1287,8 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                             "available": frame_path is not None,
                             "age_sec": age_sec,
                         },
+                        "airplay_health": health["airplay"],
+                        "intervention": health["intervention"],
                         "monitor": self._monitor_info(is_local),
                         "settings": state.settings_store.get(),
                         "latest_action": latest_action,
@@ -1105,12 +1344,27 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
-            if path not in ("/api/lan_access", "/api/settings", "/api/keep_awake"):
+            if path not in (
+                "/api/lan_access",
+                "/api/settings",
+                "/api/keep_awake",
+                "/api/intervention/decision",
+                "/api/reconnect_airplay",
+            ):
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
 
             client_ip = self.client_address[0] if self.client_address else ""
-            if not is_loopback_address(client_ip):
+            is_local = is_loopback_address(client_ip)
+            if path in ("/api/intervention/decision", "/api/reconnect_airplay"):
+                if not is_local and not state.is_lan_enabled():
+                    self._send_json(403, {"ok": False, "error": "lan_access_disabled"})
+                    return
+                authorized, _, _ = self._authorize(parsed)
+                if not authorized:
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+            elif not is_local:
                 self._send_json(
                     403,
                     {
@@ -1123,6 +1377,33 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
             body = self._read_json_body()
             if body is None:
+                return
+
+            if path == "/api/intervention/decision":
+                decision = str(body.get("decision") or "").strip().lower()
+                int_id = str(body.get("id") or "").strip() or None
+                extend_sec = int(body.get("extend_sec") or 120)
+                note = str(body.get("note") or "")
+                try:
+                    updated = state.intervention_store.submit_decision(
+                        int_id, decision, extend_sec=extend_sec, note=note
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except LookupError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                    return
+                except RuntimeError as exc:
+                    self._send_json(409, {"ok": False, "error": str(exc)})
+                    return
+                rc_info = state.trigger_safe_reconnect() if decision == "hid_open_mirror" else None
+                self._send_json(200, {"ok": True, "intervention": updated, "reconnect": rc_info})
+                return
+
+            if path == "/api/reconnect_airplay":
+                rc_info = state.trigger_safe_reconnect()
+                self._send_json(200, {"ok": bool(rc_info.get("ok")), "reconnect": rc_info})
                 return
 
             if path == "/api/lan_access":
@@ -1148,7 +1429,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     if not isinstance(patch, dict):
                         patch = {
                             k: body[k]
-                            for k in ("keep_awake", "hid", "scroll_capture", "monitor")
+                            for k in ("keep_awake", "hid", "scroll_capture", "monitor", "recovery")
                             if isinstance(body.get(k), dict)
                         }
                     saved = state.settings_store.update(patch)
@@ -1202,6 +1483,8 @@ def start_monitor_thread(
     lan_enabled: bool | None = None,
     settings_path: Path | str | None = None,
     apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    health_provider: Callable[[], dict[str, Any]] | None = None,
+    reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Start Live Monitor HTTP server in a daemon thread (loopback bypasses token auth)."""
     resolved_token = (
@@ -1215,6 +1498,8 @@ def start_monitor_thread(
         lan_enabled=lan_enabled,
         settings_path=settings_path,
         apply_device_fn=apply_device_fn,
+        health_provider=health_provider,
+        reconnect_fn=reconnect_fn,
     )
     server = ThreadingHTTPServer((host, port), _make_handler(state))
     thread = threading.Thread(target=server.serve_forever, name="xiao-monitor", daemon=True)

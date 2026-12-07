@@ -40,6 +40,7 @@ EXPECTED_TOOLS = {
     "phone_key_tap",
     "phone_batch",
     "phone_spotlight_run",
+    "phone_check_connection",
     "phone_keep_awake",
     "platform_settings_get",
     "platform_settings_update",

@@ -38,6 +38,22 @@ DEFAULT_PLATFORM_SETTINGS: dict[str, dict[str, Any]] = {
         "refresh_ms": 700,
         "show_overlay_default": True,
     },
+    "recovery": {
+        "uxplay_auto_restart": True,
+        "uxplay_max_restarts": 5,
+        "stale_frame_timeout_sec": 15,
+        "step_timeout_sec": 45,
+        "task_timeout_sec": 300,
+        "recovery_wait_timeout_sec": 120,
+        "auto_hid_reconnect_airplay": False,
+        "require_target_verification": True,
+        "airplay_target_name": "XIAO-Phone-Agent",
+        "cc_swipe_start_x": 0.85,
+        "cc_swipe_start_y": 0.02,
+        "cc_swipe_end_y": 0.35,
+        "cc_mirror_x": 0.38,
+        "cc_mirror_y": 0.43,
+    },
 }
 
 
@@ -202,11 +218,95 @@ def sanitize_platform_settings(
         ),
     }
 
+    rec_in = src.get("recovery") if isinstance(src.get("recovery"), dict) else {}
+    rec_base = seed["recovery"]
+    raw_target = rec_in.get("airplay_target_name", rec_base["airplay_target_name"])
+    target_name = str(raw_target).strip()[:64] if raw_target is not None else ""
+    if not target_name:
+        target_name = str(rec_base["airplay_target_name"])
+
+    recovery = {
+        "uxplay_auto_restart": _coerce_bool(
+            rec_in.get("uxplay_auto_restart", rec_base["uxplay_auto_restart"]),
+            bool(rec_base["uxplay_auto_restart"]),
+        ),
+        "uxplay_max_restarts": _clamp_int(
+            rec_in.get("uxplay_max_restarts", rec_base["uxplay_max_restarts"]),
+            1,
+            20,
+            int(rec_base["uxplay_max_restarts"]),
+        ),
+        "stale_frame_timeout_sec": _clamp_int(
+            rec_in.get("stale_frame_timeout_sec", rec_base["stale_frame_timeout_sec"]),
+            5,
+            120,
+            int(rec_base["stale_frame_timeout_sec"]),
+        ),
+        "step_timeout_sec": _clamp_int(
+            rec_in.get("step_timeout_sec", rec_base["step_timeout_sec"]),
+            10,
+            300,
+            int(rec_base["step_timeout_sec"]),
+        ),
+        "task_timeout_sec": _clamp_int(
+            rec_in.get("task_timeout_sec", rec_base["task_timeout_sec"]),
+            30,
+            3600,
+            int(rec_base["task_timeout_sec"]),
+        ),
+        "recovery_wait_timeout_sec": _clamp_int(
+            rec_in.get("recovery_wait_timeout_sec", rec_base["recovery_wait_timeout_sec"]),
+            15,
+            900,
+            int(rec_base["recovery_wait_timeout_sec"]),
+        ),
+        "auto_hid_reconnect_airplay": _coerce_bool(
+            rec_in.get("auto_hid_reconnect_airplay", rec_base["auto_hid_reconnect_airplay"]),
+            bool(rec_base["auto_hid_reconnect_airplay"]),
+        ),
+        "require_target_verification": _coerce_bool(
+            rec_in.get("require_target_verification", rec_base["require_target_verification"]),
+            bool(rec_base["require_target_verification"]),
+        ),
+        "airplay_target_name": target_name,
+        "cc_swipe_start_x": _clamp_float(
+            rec_in.get("cc_swipe_start_x", rec_base["cc_swipe_start_x"]),
+            0.50,
+            0.98,
+            float(rec_base["cc_swipe_start_x"]),
+        ),
+        "cc_swipe_start_y": _clamp_float(
+            rec_in.get("cc_swipe_start_y", rec_base["cc_swipe_start_y"]),
+            0.01,
+            0.12,
+            float(rec_base["cc_swipe_start_y"]),
+        ),
+        "cc_swipe_end_y": _clamp_float(
+            rec_in.get("cc_swipe_end_y", rec_base["cc_swipe_end_y"]),
+            0.20,
+            0.60,
+            float(rec_base["cc_swipe_end_y"]),
+        ),
+        "cc_mirror_x": _clamp_float(
+            rec_in.get("cc_mirror_x", rec_base["cc_mirror_x"]),
+            0.05,
+            0.95,
+            float(rec_base["cc_mirror_x"]),
+        ),
+        "cc_mirror_y": _clamp_float(
+            rec_in.get("cc_mirror_y", rec_base["cc_mirror_y"]),
+            0.10,
+            0.90,
+            float(rec_base["cc_mirror_y"]),
+        ),
+    }
+
     return {
         "keep_awake": ka,
         "hid": hid,
         "scroll_capture": scroll_capture,
         "monitor": monitor,
+        "recovery": recovery,
     }
 
 
