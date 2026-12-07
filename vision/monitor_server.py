@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import hmac
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -23,6 +27,81 @@ from vision.screen_capture import (  # noqa: E402
 )
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+TOKEN_COOKIE_NAME = "xiao_monitor_token"
+
+
+def is_loopback_address(addr: str) -> bool:
+    """Return True if addr is an IPv4/IPv6 loopback address (including IPv4-mapped IPv6)."""
+    if not addr:
+        return False
+    host = addr.split("%", 1)[0].strip()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
+
+
+TOKEN_GATE_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XIAO Phone Agent — 局域网访问验证</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0b1120; color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; padding:16px; }
+  .box { width:100%; max-width:380px; background:#111827; border:1px solid #1e293b;
+         border-radius:12px; padding:22px; box-sizing:border-box; }
+  h1 { margin:0 0 8px 0; font-size:1.1rem; color:#38bdf8; }
+  p { margin:0 0 14px 0; font-size:.86rem; color:#94a3b8; line-height:1.5; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px;
+          border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:.95rem; margin-bottom:12px; }
+  button { width:100%; padding:10px 12px; border-radius:8px; border:1px solid #3b82f6;
+           background:#1d4ed8; color:#fff; font-size:.92rem; cursor:pointer; }
+  .err { margin-bottom:12px; padding:8px 10px; border-radius:8px; background:#450a0a;
+         border:1px solid #dc2626; color:#fecaca; font-size:.82rem; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>XIAO Phone Agent 实时监控台</h1>
+  <p>当前为局域网访问，请输入访问口令（Token）后查看手机画面与审计记录。本机访问无需口令。</p>
+  __ERROR_BLOCK__
+  <form method="get" action="/">
+    <input type="password" name="token" placeholder="请输入访问口令 (Token)" autofocus required>
+    <button type="submit">验证并进入</button>
+  </form>
+</div>
+</body>
+</html>
+"""
+
+LAN_DISABLED_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XIAO Phone Agent — 局域网访问未开放</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0b1120; color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; padding:16px; }
+  .box { width:100%; max-width:400px; background:#111827; border:1px solid #7f1d1d;
+         border-radius:12px; padding:22px; box-sizing:border-box; }
+  h1 { margin:0 0 8px 0; font-size:1.1rem; color:#f87171; }
+  p { margin:0; font-size:.88rem; color:#cbd5e1; line-height:1.6; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>局域网访问未开放</h1>
+  <p>当前仅允许本机访问监控台；如需从局域网查看，请先在宿主机浏览器的本机页面右上角开启「局域网访问」开关。</p>
+</div>
+</body>
+</html>
+"""
 
 MONITOR_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -72,6 +151,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   <h1>XIAO Phone Agent — 实时监控 & 审计排查台（关闭网页即退回纯后台）</h1>
   <div class="controls">
     <span id="liveBadge" class="pill">LIVE: 等待画面</span>
+    <button id="lanToggleBtn" class="sec" style="display:none" onclick="toggleLanAccess()">局域网访问：已关闭</button>
     <button id="pauseBtn" class="sec" onclick="togglePause()">暂停刷新</button>
     <button id="overlayBtn" class="sec" onclick="toggleOverlay()">隐藏操作标注</button>
     <button class="sec" onclick="refreshAll()">立即刷新</button>
@@ -113,10 +193,41 @@ let paused = false;
 let showOverlay = true;
 let selectedSessionId = '';
 let latestOverlay = null;
+let lanEnabled = false;
 
 function togglePause() {
   paused = !paused;
   $('pauseBtn').textContent = paused ? '恢复刷新' : '暂停刷新';
+}
+
+function updateLanButton(mon) {
+  const btn = $('lanToggleBtn');
+  if (!mon || !mon.is_localhost || !mon.can_serve_lan) {
+    btn.style.display = 'none';
+    return;
+  }
+  btn.style.display = 'inline-block';
+  lanEnabled = !!mon.lan_enabled;
+  if (lanEnabled) {
+    btn.textContent = '局域网访问：已开启（点击关闭）';
+    btn.style.background = '#15803d';
+    btn.style.borderColor = '#22c55e';
+  } else {
+    btn.textContent = '局域网访问：已关闭（点击开启）';
+    btn.style.background = '';
+    btn.style.borderColor = '';
+  }
+}
+
+async function toggleLanAccess() {
+  const r = await fetch('/api/lan_access', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: !lanEnabled }),
+  });
+  if (r.ok) {
+    await refreshAll();
+  }
 }
 
 function toggleOverlay() {
@@ -252,6 +363,7 @@ async function refreshAll() {
   const r = await fetch('/api/latest');
   if (r.ok) {
     const latest = await r.json();
+    updateLanButton(latest.monitor);
     const act = latest.latest_action || {};
     latestOverlay = act.overlay || null;
     $('latestBox').textContent = act.action
@@ -277,9 +389,30 @@ window.addEventListener('resize', drawOverlay);
 
 
 class _MonitorState:
-    def __init__(self, live_dir: Path | None, log_dir: Path | None) -> None:
+    def __init__(
+        self,
+        live_dir: Path | None,
+        log_dir: Path | None,
+        token: str = "",
+        bind_host: str = "127.0.0.1",
+        lan_enabled: bool | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
         self.live_dir = Path(live_dir) if live_dir is not None else default_live_dir()
         self.audit = AuditLogger(log_dir=log_dir)
+        self.token = (token or "").strip()
+        self.bind_host = bind_host
+        self.can_serve_lan = not is_loopback_address(bind_host)
+        self._lan_enabled = self.can_serve_lan if lan_enabled is None else bool(lan_enabled)
+
+    def is_lan_enabled(self) -> bool:
+        with self._lock:
+            return self._lan_enabled
+
+    def set_lan_enabled(self, enabled: bool) -> bool:
+        with self._lock:
+            self._lan_enabled = bool(enabled)
+            return self._lan_enabled
 
 
 def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
@@ -287,24 +420,117 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
+        def _send_bytes(
+            self,
+            code: int,
+            content_type: str,
+            data: bytes,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in extra_headers or ():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
-        def _send_json(self, code: int, payload: Any) -> None:
+        def _send_json(
+            self,
+            code: int,
+            payload: Any,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._send_bytes(code, "application/json; charset=utf-8", raw)
+            self._send_bytes(code, "application/json; charset=utf-8", raw, extra_headers=extra_headers)
+
+        def _authorize(self, parsed: Any) -> tuple[bool, bool, bool]:
+            """Return (authorized, matched_via_query, bad_query_token)."""
+            client_ip = self.client_address[0] if self.client_address else ""
+            if not state.token or is_loopback_address(client_ip):
+                return True, False, False
+
+            qs = parse_qs(parsed.query)
+            query_token = (qs.get("token") or [""])[0].strip()
+            if query_token and hmac.compare_digest(query_token, state.token):
+                return True, True, False
+
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(cookie_hdr)
+                except Exception:
+                    cookie = SimpleCookie()
+                morsel = cookie.get(TOKEN_COOKIE_NAME)
+                if morsel is not None and hmac.compare_digest(morsel.value, state.token):
+                    return True, False, False
+
+            hdr_token = (self.headers.get("X-Monitor-Token") or "").strip()
+            if not hdr_token:
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                if auth_hdr.lower().startswith("bearer "):
+                    hdr_token = auth_hdr[7:].strip()
+            if hdr_token and hmac.compare_digest(hdr_token, state.token):
+                return True, False, False
+
+            return False, False, bool(query_token)
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
+            client_ip = self.client_address[0] if self.client_address else ""
+            is_local = is_loopback_address(client_ip)
+
+            if not is_local and not state.is_lan_enabled():
+                if path in ("/", "/index.html"):
+                    self._send_bytes(
+                        403,
+                        "text/html; charset=utf-8",
+                        LAN_DISABLED_HTML.encode("utf-8"),
+                    )
+                    return
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "lan_access_disabled",
+                        "message": "局域网访问未开放",
+                    },
+                )
+                return
+
+            authorized, from_query, bad_query = self._authorize(parsed)
+            if not authorized:
+                if path in ("/", "/index.html"):
+                    err_html = '<div class="err">口令错误，请重试。</div>' if bad_query else ""
+                    html = TOKEN_GATE_HTML.replace("__ERROR_BLOCK__", err_html)
+                    self._send_bytes(401, "text/html; charset=utf-8", html.encode("utf-8"))
+                    return
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+
+            cookie_headers: list[tuple[str, str]] = []
+            if from_query and state.token:
+                cookie_val = f"{TOKEN_COOKIE_NAME}={state.token}; HttpOnly; SameSite=Lax; Path=/"
+                cookie_headers.append(("Set-Cookie", cookie_val))
+                if path in ("/", "/index.html"):
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Set-Cookie", cookie_val)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
 
             if path == "/" or path == "/index.html":
-                self._send_bytes(200, "text/html; charset=utf-8", MONITOR_HTML.encode("utf-8"))
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    MONITOR_HTML.encode("utf-8"),
+                    extra_headers=cookie_headers,
+                )
                 return
 
             if path == "/api/live.jpg":
@@ -312,10 +538,12 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 if frame_path is None or not frame_path.is_file():
                     self.send_response(204)
                     self.send_header("Cache-Control", "no-store")
+                    for k, v in cookie_headers:
+                        self.send_header(k, v)
                     self.end_headers()
                     return
                 ctype = "image/png" if frame_path.suffix.lower() == ".png" else "image/jpeg"
-                self._send_bytes(200, ctype, frame_path.read_bytes())
+                self._send_bytes(200, ctype, frame_path.read_bytes(), extra_headers=cookie_headers)
                 return
 
             if path == "/api/latest":
@@ -331,14 +559,25 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                             "available": frame_path is not None,
                             "age_sec": age_sec,
                         },
+                        "monitor": {
+                            "is_localhost": is_local,
+                            "can_serve_lan": state.can_serve_lan,
+                            "lan_enabled": state.is_lan_enabled(),
+                            "token_configured": bool(state.token),
+                        },
                         "latest_action": latest_action,
                         "latest_session": sessions[0] if sessions else None,
                     },
+                    extra_headers=cookie_headers,
                 )
                 return
 
             if path == "/api/sessions":
-                self._send_json(200, {"ok": True, "sessions": state.audit.list_sessions(limit=25)})
+                self._send_json(
+                    200,
+                    {"ok": True, "sessions": state.audit.list_sessions(limit=25)},
+                    extra_headers=cookie_headers,
+                )
                 return
 
             if path.startswith("/api/sessions/"):
@@ -353,7 +592,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     if not sess:
                         self._send_json(404, {"ok": False, "error": "session_not_found"})
                         return
-                    self._send_json(200, sess)
+                    self._send_json(200, sess, extra_headers=cookie_headers)
                     return
 
                 if len(parts) == 3 and parts[1] == "frames":
@@ -371,10 +610,53 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                         self._send_json(404, {"ok": False, "error": "frame_not_found"})
                         return
                     ctype = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
-                    self._send_bytes(200, ctype, fpath.read_bytes())
+                    self._send_bytes(200, ctype, fpath.read_bytes(), extra_headers=cookie_headers)
                     return
 
             self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/lan_access":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+
+            client_ip = self.client_address[0] if self.client_address else ""
+            if not is_loopback_address(client_ip):
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "localhost_only",
+                        "message": "仅允许本机修改局域网访问开关",
+                    },
+                )
+                return
+
+            raw_len = int(self.headers.get("Content-Length") or "0")
+            body: dict[str, Any] = {}
+            if 0 < raw_len <= 4096:
+                try:
+                    parsed_body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                    if isinstance(parsed_body, dict):
+                        body = parsed_body
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid_json"})
+                    return
+
+            if "enabled" in body:
+                new_val = state.set_lan_enabled(bool(body["enabled"]))
+            else:
+                new_val = state.set_lan_enabled(not state.is_lan_enabled())
+
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "lan_enabled": new_val,
+                    "can_serve_lan": state.can_serve_lan,
+                },
+            )
 
     return MonitorHandler
 
@@ -384,11 +666,19 @@ def start_monitor_thread(
     port: int = 8765,
     live_dir: Path | str | None = None,
     log_dir: Path | str | None = None,
+    token: str | None = None,
+    lan_enabled: bool | None = None,
 ) -> ThreadingHTTPServer:
-    """Start localhost Live Monitor HTTP server in a daemon thread."""
+    """Start Live Monitor HTTP server in a daemon thread (loopback bypasses token auth)."""
+    resolved_token = (
+        token if token is not None else os.environ.get("XIAO_MONITOR_TOKEN", "")
+    ).strip()
     state = _MonitorState(
         live_dir=Path(live_dir) if live_dir is not None else None,
         log_dir=Path(log_dir) if log_dir is not None else None,
+        token=resolved_token,
+        bind_host=host,
+        lan_enabled=lan_enabled,
     )
     server = ThreadingHTTPServer((host, port), _make_handler(state))
     thread = threading.Thread(target=server.serve_forever, name="xiao-monitor", daemon=True)
@@ -399,10 +689,12 @@ def start_monitor_thread(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m vision.monitor_server",
-        description="On-demand localhost Live Monitor & Audit Inspector.",
+        description="On-demand Live Monitor & Audit Inspector.",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--token", default=None, help="LAN access token (localhost still bypasses auth; defaults to $XIAO_MONITOR_TOKEN).")
+    parser.add_argument("--lan-disabled", action="store_true", help="Start listening on --host with LAN access toggled off until enabled locally.")
     parser.add_argument("--live-dir", default=None)
     parser.add_argument("--log-dir", default=None)
     args = parser.parse_args(argv)
@@ -412,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         live_dir=args.live_dir,
         log_dir=args.log_dir,
+        token=args.token,
+        lan_enabled=False if args.lan_disabled else None,
     )
     bound_port = srv.server_address[1]
     print(f"Monitor dashboard listening at http://{args.host}:{bound_port}/", flush=True)
