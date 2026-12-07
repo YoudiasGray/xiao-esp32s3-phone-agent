@@ -1,4 +1,15 @@
-"""Unified MCP Server exposing Track 1 (HID Hand), Track 2 (Screen Eye), and Playbook Memory."""
+"""Unified MCP Server exposing Track 1 (HID Hand), Track 2 (Screen Eye), and Playbook Memory.
+
+Layered Execution Routing (L1 -> L2 -> L3):
+- L1 (Cloud API / ADB / Direct Protocol): Zero-UI deterministic actions when available
+  (e.g., `android_list_apps`, `android_launch_app`, `android_foreground_app`, or plugin APIs).
+- L2 (`Cmd+Space` Spotlight + iOS Shortcuts / Deterministic Keyboard Macros): Prefer
+  `phone_spotlight_run` (Cmd+Space -> type target/shortcut -> Enter / IME double-Enter)
+  over visual home-screen paging whenever launching apps or triggering shortcuts on iOS.
+- L3 (Vision + Physical HID): Use `capture_screen` / `scroll_capture_series` ("Eye") paired
+  with `phone_tap` / `phone_swipe` / `phone_long_press` / `phone_batch` ("Hand") for
+  in-app visual navigation, verification, and `playbook_learn` knowledge distillation.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 from mcp_server import android_tools  # noqa: E402
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
+from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
 from vision.screen_capture import (  # noqa: E402
     capture_android,
@@ -29,6 +41,7 @@ from vision.screen_capture import (  # noqa: E402
     capture_window,
     list_targets,
 )
+from vision.scroll_capture import scroll_capture_series as _scroll_capture_series  # noqa: E402
 
 # MCP stdio uses stdout strictly for JSON-RPC messages; keep logs on stderr.
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
@@ -36,10 +49,12 @@ logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 SERVER_INSTRUCTIONS = """
 你是连接到 Seeed Studio XIAO ESP32S3 Plus 物理手机控制硬件的 AI 手机自动化助手，同时拥有“手”（BLE 绝对坐标键鼠 HID + ADB）与“眼”（Android ADB 截屏 + iPhone/投屏窗口抓帧）。
 
-面对用户的自然语言手机控制需求，请严格遵循以下闭环原则：
+面对用户的自然语言手机控制需求，请严格遵循以下分层路由与闭环原则：
 1. 【先查记忆与状态】：优先调用 `playbook_search(query, platform)` 检索已沉淀的操作方案，并调用 `device_status()` 确认当前激活槽位、BLE 连接、ADB 设备与投屏窗口状态。
-2. 【明确决策：能做才做，不懂就问】：
-   - 若命中高/中置信度 Playbook，或结合 `capture_screen` 与现有工具能明确推导出安全、完整的操作步骤 → 逐步执行，并在关键步骤后截屏验证。
+2. 【分层路由决策（L1 → L2 → L3）】：
+   - **L1（直连协议 / Cloud API / ADB）**：有确定 API 或 Android `android_launch_app` / `android_list_apps` 时优先直连执行，零视觉往返。
+   - **L2（`Cmd+Space` Spotlight + 快捷指令 / 确定性键盘宏）**：在 iOS 打开应用或触发预置快捷指令时，优先调用 `phone_spotlight_run(query, ime_commit=True)` 一步完成 `Cmd+Space` → 输入名称 → 回车（含中文输入法双回车确认），避免逐轮看图翻页找图标。
+   - **L3（视觉感知 + 物理 HID）**：进入应用内复杂页面时，结合 `capture_screen` / `scroll_capture_series` 与 `phone_tap` / `phone_swipe` / `phone_batch` 逐步执行并在关键步骤后截屏验证。
    - 若**不知道如何做**（未命中 Playbook 且仅凭当前屏幕与工具无法确定安全、完整的操作入口/前置快捷指令/业务路径）→ **不要盲目乱点**！向用户简明说明已知状态与缺失信息，直接向用户提问确认具体操作方式。
 3. 【边用边沉淀，越用越聪明】：
    - 当用户告诉你正确操作方法，或你通过探索成功完成一个新流程后，立即调用 `playbook_learn(...)` 将触发词、步骤与注意事项保存到本地知识库（`playbooks/local/`）。
@@ -56,6 +71,7 @@ mcp = FastMCP("xiao-phone-agent", instructions=SERVER_INSTRUCTIONS)
 transport = XiaoTransport()
 store = PlaybookStore()
 audit = AuditLogger()
+settings_store = PlatformSettingsStore()
 
 
 def _record(
@@ -120,21 +136,13 @@ async def switch_ble_slot(slot: int) -> dict[str, Any]:
     return res
 
 
-@mcp.tool()
-async def capture_screen(
+async def _capture_frame_for_source(
     source: str = "auto",
     target: str = "",
     auto_crop: bool = True,
     max_dim: int = 1280,
-) -> Any:
-    """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|live|android|window），返回元信息与图像。"""
-    t0 = time.perf_counter()
-    req_args = {
-        "source": source,
-        "target": target,
-        "auto_crop": auto_crop,
-        "max_dim": max_dim,
-    }
+) -> tuple[dict[str, Any], str | None]:
+    """Capture a single screen frame for capture_screen / verify_capture."""
     src = (source or "auto").strip().lower()
     tgt = (target or "").strip()
 
@@ -225,24 +233,49 @@ async def capture_screen(
                     max_dim=max_dim,
                 )
             else:
-                err_obj = {
-                    "ok": False,
-                    "error": "no_capture_target_found",
-                    "capture_targets": targets,
-                    "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
-                }
-                await asyncio.to_thread(_record, "capture_screen", req_args, err_obj, t0)
-                return json.dumps(err_obj, ensure_ascii=False)
+                return (
+                    {
+                        "ok": False,
+                        "error": "no_capture_target_found",
+                        "capture_targets": targets,
+                        "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
+                    },
+                    None,
+                )
     else:
-        err_obj = {
-            "ok": False,
-            "error": f"invalid_source: {source} (expected auto|live|android|window)",
-        }
-        await asyncio.to_thread(_record, "capture_screen", req_args, err_obj, t0)
-        return json.dumps(err_obj, ensure_ascii=False)
+        return (
+            {
+                "ok": False,
+                "error": f"invalid_source: {source} (expected auto|live|android|window)",
+            },
+            None,
+        )
 
     res_dict = result.to_dict()
-    frame_to_save = result.path if (result.ok and result.path and Path(result.path).is_file()) else None
+    frame_to_save = (
+        result.path if (result.ok and result.path and Path(result.path).is_file()) else None
+    )
+    return res_dict, frame_to_save
+
+
+@mcp.tool()
+async def capture_screen(
+    source: str = "auto",
+    target: str = "",
+    auto_crop: bool = True,
+    max_dim: int = 1280,
+) -> Any:
+    """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|live|android|window），返回元信息与图像。"""
+    t0 = time.perf_counter()
+    req_args = {
+        "source": source,
+        "target": target,
+        "auto_crop": auto_crop,
+        "max_dim": max_dim,
+    }
+    res_dict, frame_to_save = await _capture_frame_for_source(
+        source=source, target=target, auto_crop=auto_crop, max_dim=max_dim
+    )
     await asyncio.to_thread(_record, "capture_screen", req_args, res_dict, t0, frame_to_save)
     payload = json.dumps(res_dict, ensure_ascii=False)
     if frame_to_save:
@@ -251,16 +284,140 @@ async def capture_screen(
 
 
 @mcp.tool()
+async def scroll_capture_series(
+    note: str = "",
+    source: str = "auto",
+    target: str = "",
+    out_dir: str = "",
+    max_pages: int | None = None,
+    x1: float = 0.5,
+    y1: float | None = None,
+    x2: float = 0.5,
+    y2: float | None = None,
+    duration_ms: int | None = None,
+    hold_end_ms: int | None = None,
+    settle_sec: float | None = None,
+    top_ignore: float = 0.10,
+    bottom_ignore: float = 0.14,
+    right_ignore: float = 0.06,
+    min_overlap_ratio: float | None = None,
+    max_backtracks: int = 2,
+    auto_crop: bool = True,
+    max_dim: int = 1280,
+) -> dict[str, Any]:
+    """解耦长列表连续翻页截图原语：自动裁边分析中间内容带，检测触底停机与过冲回拉补拍，输出不可变目录与 manifest.json。"""
+    t0 = time.perf_counter()
+    st = await asyncio.to_thread(settings_store.get)
+    sc_cfg = st["scroll_capture"]
+    hid_cfg = st["hid"]
+    eff_max_pages = int(sc_cfg["max_pages"]) if max_pages is None else max_pages
+    eff_duration_ms = int(sc_cfg["duration_ms"]) if duration_ms is None else duration_ms
+    eff_hold_end_ms = int(hid_cfg["swipe_hold_end_ms"]) if hold_end_ms is None else hold_end_ms
+    eff_settle_sec = float(sc_cfg["settle_sec"]) if settle_sec is None else settle_sec
+    eff_min_overlap = float(sc_cfg["min_overlap_ratio"]) if min_overlap_ratio is None else min_overlap_ratio
+    half_span = float(sc_cfg["step_ratio"]) / 2.0
+    eff_y1 = round(0.50 + half_span, 4) if y1 is None else y1
+    eff_y2 = round(0.50 - half_span, 4) if y2 is None else y2
+
+    req_args: dict[str, Any] = {
+        "note": note,
+        "source": source,
+        "target": target,
+        "out_dir": out_dir,
+        "max_pages": eff_max_pages,
+        "x1": x1,
+        "y1": eff_y1,
+        "x2": x2,
+        "y2": eff_y2,
+        "duration_ms": eff_duration_ms,
+        "hold_end_ms": eff_hold_end_ms,
+        "settle_sec": eff_settle_sec,
+        "top_ignore": top_ignore,
+        "bottom_ignore": bottom_ignore,
+        "right_ignore": right_ignore,
+        "min_overlap_ratio": eff_min_overlap,
+        "max_backtracks": max_backtracks,
+        "auto_crop": auto_crop,
+        "max_dim": max_dim,
+    }
+
+    def _hid_swipe(
+        sx1: float,
+        sy1: float,
+        sx2: float,
+        sy2: float,
+        duration_ms: int = 420,
+        hold_end_ms: int = 150,
+    ) -> dict[str, Any]:
+        return transport.request(
+            "swipe",
+            x1=sx1,
+            y1=sy1,
+            x2=sx2,
+            y2=sy2,
+            duration_ms=duration_ms,
+            hold_end_ms=hold_end_ms,
+        )
+
+    res = await asyncio.to_thread(
+        _scroll_capture_series,
+        out_dir=out_dir or None,
+        source=source,
+        target=target,
+        note=note,
+        max_pages=eff_max_pages,
+        x1=x1,
+        y1=eff_y1,
+        x2=x2,
+        y2=eff_y2,
+        duration_ms=eff_duration_ms,
+        hold_end_ms=eff_hold_end_ms,
+        settle_sec=eff_settle_sec,
+        top_ignore=top_ignore,
+        bottom_ignore=bottom_ignore,
+        right_ignore=right_ignore,
+        min_overlap_ratio=eff_min_overlap,
+        max_backtracks=max_backtracks,
+        auto_crop=auto_crop,
+        max_dim=max_dim,
+        swipe_fn=_hid_swipe,
+    )
+    await asyncio.to_thread(
+        _record, "scroll_capture_series", req_args, res, t0, None, note
+    )
+    return res
+
+
+@mcp.tool()
 async def phone_tap(
-    x: float, y: float, button: str = "left", count: int = 1
+    x: float,
+    y: float,
+    button: str = "left",
+    count: int = 1,
+    wake_nudge: bool | None = None,
+    pre_delay_ms: int | None = None,
+    hold_ms: int | None = None,
 ) -> dict[str, Any]:
     """在手机屏幕归一化坐标 (x, y) ∈ [0.0, 1.0] 执行物理蓝牙点击（兼容 iOS 辅助触控）。"""
     t0 = time.perf_counter()
-    res = await transport.arequest("tap", x=x, y=y, button=button, count=count)
+    hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
+    eff_nudge = bool(hid_cfg["tap_wake_nudge"]) if wake_nudge is None else wake_nudge
+    eff_pre = int(hid_cfg["tap_pre_delay_ms"]) if pre_delay_ms is None else pre_delay_ms
+    eff_hold = int(hid_cfg["tap_hold_ms"]) if hold_ms is None else hold_ms
+    req_kwargs: dict[str, Any] = {
+        "x": x,
+        "y": y,
+        "button": button,
+        "count": count,
+        "wake_nudge": eff_nudge,
+        "pre_delay_ms": eff_pre,
+        "hold_ms": eff_hold,
+    }
+    res = await transport.arequest("tap", **req_kwargs)
     await asyncio.to_thread(
         _record,
         "phone_tap",
-        {"x": x, "y": y, "button": button, "count": count},
+        req_kwargs,
         res,
         t0,
     )
@@ -292,16 +449,28 @@ async def phone_swipe(
     y2: float,
     duration_ms: int = 350,
     button: str = "left",
+    hold_end_ms: int | None = None,
 ) -> dict[str, Any]:
-    """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)。"""
+    """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)；末尾停留 hold_end_ms 抑制 iOS 惯性过冲。"""
     t0 = time.perf_counter()
-    res = await transport.arequest(
-        "swipe", x1=x1, y1=y1, x2=x2, y2=y2, duration_ms=duration_ms, button=button
+    hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
+    eff_hold_end = (
+        int(hid_cfg["swipe_hold_end_ms"]) if hold_end_ms is None else hold_end_ms
     )
+    req_kwargs: dict[str, Any] = {
+        "x1": x1,
+        "y1": y1,
+        "x2": x2,
+        "y2": y2,
+        "duration_ms": duration_ms,
+        "button": button,
+        "hold_end_ms": eff_hold_end,
+    }
+    res = await transport.arequest("swipe", **req_kwargs)
     await asyncio.to_thread(
         _record,
         "phone_swipe",
-        {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms, "button": button},
+        req_kwargs,
         res,
         t0,
     )
@@ -346,6 +515,128 @@ async def phone_batch(steps: list[dict[str, Any]]) -> dict[str, Any]:
     res = await transport.arequest("hid_batch", steps=steps, timeout=30.0)
     await asyncio.to_thread(_record, "phone_batch", {"steps": steps}, res, t0)
     return res
+
+
+@mcp.tool()
+async def phone_spotlight_run(
+    query: str,
+    ime_commit: bool = True,
+    verify_capture: bool = False,
+    spotlight_wait_sec: float = 0.45,
+    search_wait_sec: float = 0.45,
+    ime_commit_wait_sec: float = 0.18,
+    launch_wait_sec: float = 1.0,
+    source: str = "auto",
+    target: str = "",
+    max_dim: int = 1280,
+) -> Any:
+    """L2 确定性启动/快捷指令原语：发送 Cmd+Space 唤起 Spotlight，输入名称并回车执行（ime_commit=True 时发送双回车以兼容 iOS 拼音输入法）。"""
+    t0 = time.perf_counter()
+    clean_query = (query or "").strip()
+    req_args: dict[str, Any] = {
+        "query": clean_query,
+        "ime_commit": bool(ime_commit),
+        "verify_capture": bool(verify_capture),
+        "spotlight_wait_sec": spotlight_wait_sec,
+        "search_wait_sec": search_wait_sec,
+        "ime_commit_wait_sec": ime_commit_wait_sec,
+        "launch_wait_sec": launch_wait_sec,
+        "source": source,
+        "target": target,
+        "max_dim": max_dim,
+    }
+    if not clean_query:
+        err_res = {"ok": False, "error": "query_required", "steps": []}
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, err_res, t0)
+        return err_res
+
+    executed: list[dict[str, Any]] = []
+
+    async def _run_hid(label: str, cmd: str, **kwargs: Any) -> dict[str, Any]:
+        r = await transport.arequest(cmd, **kwargs)
+        executed.append({"step": label, "cmd": cmd, "ok": bool(r.get("ok"))})
+        return r
+
+    r_spot = await _run_hid("open_spotlight", "key_tap", key="SPACE", mods=["CMD"])
+    if not r_spot.get("ok"):
+        out = {
+            "ok": False,
+            "error": r_spot.get("error") or "spotlight_hotkey_failed",
+            "query": clean_query,
+            "steps": executed,
+        }
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+        return out
+
+    if spotlight_wait_sec > 0:
+        await asyncio.sleep(min(5.0, float(spotlight_wait_sec)))
+
+    r_type = await _run_hid(
+        "type_query", "key_text", text=clean_query, timeout=25.0
+    )
+    if not r_type.get("ok"):
+        out = {
+            "ok": False,
+            "error": r_type.get("error") or "spotlight_type_failed",
+            "query": clean_query,
+            "steps": executed,
+        }
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+        return out
+
+    if search_wait_sec > 0:
+        await asyncio.sleep(min(5.0, float(search_wait_sec)))
+
+    r_enter1 = await _run_hid("enter_primary", "key_tap", key="ENTER")
+    if not r_enter1.get("ok"):
+        out = {
+            "ok": False,
+            "error": r_enter1.get("error") or "spotlight_enter_failed",
+            "query": clean_query,
+            "steps": executed,
+        }
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+        return out
+
+    enter_count = 1
+    if ime_commit:
+        if ime_commit_wait_sec > 0:
+            await asyncio.sleep(min(3.0, float(ime_commit_wait_sec)))
+        r_enter2 = await _run_hid("enter_ime_commit", "key_tap", key="ENTER")
+        if not r_enter2.get("ok"):
+            out = {
+                "ok": False,
+                "error": r_enter2.get("error") or "spotlight_ime_commit_failed",
+                "query": clean_query,
+                "enter_count": enter_count,
+                "steps": executed,
+            }
+            await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+            return out
+        enter_count = 2
+
+    out_res: dict[str, Any] = {
+        "ok": True,
+        "query": clean_query,
+        "ime_commit": bool(ime_commit),
+        "enter_count": enter_count,
+        "steps": executed,
+    }
+    frame_to_save: str | None = None
+    if verify_capture:
+        if launch_wait_sec > 0:
+            await asyncio.sleep(min(10.0, float(launch_wait_sec)))
+        cap_dict, frame_to_save = await _capture_frame_for_source(
+            source=source, target=target, auto_crop=True, max_dim=max_dim
+        )
+        out_res["capture"] = cap_dict
+
+    await asyncio.to_thread(
+        _record, "phone_spotlight_run", req_args, out_res, t0, frame_to_save
+    )
+    if frame_to_save:
+        return [json.dumps(out_res, ensure_ascii=False), Image(path=frame_to_save)]
+    return out_res
 
 
 @mcp.tool()
@@ -417,7 +708,7 @@ async def playbook_search(
 async def playbook_list(
     platform: str = "any", scope: str = "all"
 ) -> dict[str, Any]:
-    """列出内置与本地已沉淀的 Playbook 方案（scope: all|builtin|local）。"""
+    """列出内置、外部挂载插件与本地沉淀的 Playbook 方案（scope: all|builtin|local|plugin）。"""
     items = await asyncio.to_thread(
         store.list_playbooks, platform=platform, scope=scope
     )
@@ -506,6 +797,108 @@ async def playbook_delete(playbook_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def phone_keep_awake(
+    enabled: bool | None = None,
+    interval_sec: int | None = None,
+    ttl_sec: int | None = None,
+    jitter: int | None = None,
+    persist: bool = False,
+) -> dict[str, Any]:
+    """控制开发板蓝牙防锁屏保活（Keep-Awake）：在 BLE 已加密连接且空闲时周期性微幅唤醒指针。"""
+    t0 = time.perf_counter()
+    patch: dict[str, Any] = {}
+    if enabled is not None:
+        patch["enabled"] = enabled
+    if interval_sec is not None:
+        patch["interval_sec"] = interval_sec
+    if ttl_sec is not None:
+        patch["ttl_sec"] = ttl_sec
+    if jitter is not None:
+        patch["jitter"] = jitter
+    st = await asyncio.to_thread(
+        settings_store.update if patch else settings_store.get,
+        *([{"keep_awake": patch}] if patch else []),
+    )
+    ka = st["keep_awake"]
+    req_kwargs: dict[str, Any] = {
+        "enabled": bool(ka["enabled"]) if enabled is None else bool(enabled),
+        "interval_sec": int(ka["interval_sec"]),
+        "ttl_sec": int(ka["ttl_sec"]),
+        "jitter": int(ka["jitter"]),
+        "persist": bool(persist),
+    }
+    res = await transport.arequest("keep_awake", timeout=5.0, **req_kwargs)
+    await asyncio.to_thread(_record, "phone_keep_awake", req_kwargs, res, t0)
+    return res
+
+
+@mcp.tool()
+async def platform_settings_get() -> dict[str, Any]:
+    """读取本机持久化的平台运行参数（Keep-Awake、HID 默认值、长列表抓拍、监控台设置）。"""
+    t0 = time.perf_counter()
+    st = await asyncio.to_thread(settings_store.get)
+    res = {"ok": True, "path": str(settings_store.path), "settings": st}
+    await asyncio.to_thread(_record, "platform_settings_get", {}, res, t0)
+    return res
+
+
+@mcp.tool()
+async def platform_settings_update(
+    patch: dict[str, Any] | None = None,
+    reset: bool = False,
+    apply_to_device: bool = False,
+) -> dict[str, Any]:
+    """更新本机平台设置（自动类型校验与边界钳位），可选同步下发到 XIAO 开发板 NVS。"""
+    t0 = time.perf_counter()
+    if reset:
+        updated = await asyncio.to_thread(settings_store.reset)
+    else:
+        updated = await asyncio.to_thread(settings_store.update, patch or {})
+
+    res: dict[str, Any] = {
+        "ok": True,
+        "path": str(settings_store.path),
+        "settings": updated,
+    }
+    if apply_to_device:
+        ka = updated["keep_awake"]
+        hid = updated["hid"]
+        ka_res, hid_res = await asyncio.gather(
+            transport.arequest(
+                "keep_awake",
+                timeout=4.0,
+                enabled=bool(ka["enabled"]),
+                interval_sec=int(ka["interval_sec"]),
+                ttl_sec=int(ka["ttl_sec"]),
+                jitter=int(ka["jitter"]),
+                persist=True,
+            ),
+            transport.arequest(
+                "hid_config_set",
+                timeout=4.0,
+                tap_wake_nudge=bool(hid["tap_wake_nudge"]),
+                tap_pre_delay_ms=int(hid["tap_pre_delay_ms"]),
+                tap_hold_ms=int(hid["tap_hold_ms"]),
+                swipe_hold_end_ms=int(hid["swipe_hold_end_ms"]),
+            ),
+        )
+        res["device_sync"] = {
+            "ok": bool(ka_res.get("ok") and hid_res.get("ok")),
+            "keep_awake": ka_res,
+            "hid": hid_res,
+        }
+
+    await asyncio.to_thread(
+        _record,
+        "platform_settings_update",
+        {"patch": patch or {}, "reset": reset, "apply_to_device": apply_to_device},
+        res,
+        t0,
+    )
+    return res
+
+
+@mcp.tool()
 async def session_start(
     request: str,
     platform: str = "ios",
@@ -513,8 +906,8 @@ async def session_start(
     plan: str = "",
     playbook_id: str = "",
 ) -> dict[str, Any]:
-    """开启一次结构化执行审计会话，记录用户需求、AI 分析判断与拟定执行计划。"""
-    return await asyncio.to_thread(
+    """开启一次结构化执行审计会话，记录用户需求、AI 分析判断与拟定执行计划；若启用会话自动保活则同步开启。"""
+    res = await asyncio.to_thread(
         audit.start_session,
         request=request,
         platform=platform,
@@ -522,6 +915,20 @@ async def session_start(
         plan=plan,
         playbook_id=playbook_id,
     )
+    try:
+        ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
+        if ka.get("auto_on_session"):
+            await transport.arequest(
+                "keep_awake",
+                timeout=3.0,
+                enabled=True,
+                interval_sec=int(ka["interval_sec"]),
+                ttl_sec=int(ka["ttl_sec"]),
+                jitter=int(ka["jitter"]),
+            )
+    except Exception:
+        pass
+    return res
 
 
 @mcp.tool()
@@ -531,14 +938,21 @@ async def session_finish(
     lessons: str = "",
     session_id: str = "",
 ) -> dict[str, Any]:
-    """结束当前（或指定）审计会话并生成 Markdown 复盘报告。"""
-    return await asyncio.to_thread(
+    """结束当前（或指定）审计会话并生成 Markdown 复盘报告；若启用会话自动保活则同步关闭。"""
+    res = await asyncio.to_thread(
         audit.finish_session,
         status=status,
         actual_outcome=actual_outcome,
         lessons=lessons,
         session_id=session_id,
     )
+    try:
+        ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
+        if ka.get("auto_on_session"):
+            await transport.arequest("keep_awake", timeout=3.0, enabled=False)
+    except Exception:
+        pass
+    return res
 
 
 @mcp.tool()

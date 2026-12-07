@@ -38,6 +38,24 @@ def _summarize_result(action: str, result: Any) -> tuple[bool, str]:
             return False, str(result.get("error") or result.get("hint") or "failed")[:240]
         if action == "capture_screen":
             return True, f"{result.get('source', '')} {result.get('width', 0)}x{result.get('height', 0)}".strip()
+        if action == "scroll_capture_series":
+            return True, (
+                f"pages={result.get('page_count', 0)} "
+                f"backtracks={result.get('backtrack_count', 0)} "
+                f"reason={result.get('bottom_reason', '')}"
+            ).strip()
+        if action == "phone_keep_awake":
+            return True, (
+                f"enabled={result.get('keep_awake_enabled', '')} "
+                f"interval={result.get('keep_awake_interval_sec', '')}s"
+            ).strip()
+        if action in ("platform_settings_get", "platform_settings_update"):
+            return True, action
+        if action == "phone_spotlight_run":
+            return True, (
+                f"query={result.get('query', '')} "
+                f"enters={result.get('enter_count', 0)}"
+            ).strip()
         if action == "android_list_apps":
             return True, f"count={result.get('count', 0)}"
         if action == "playbook_search":

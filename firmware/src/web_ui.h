@@ -120,6 +120,27 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     </div>
     <pre id="log">等待操作...</pre>
   </div>
+
+  <div class="card">
+    <h2>5. 防锁屏保活 (Keep-Awake) &amp; HID 默认参数</h2>
+    <div style="font-size:.8rem;color:var(--muted);margin-bottom:6px">开机默认关闭保活以确保安全；开启后仅在 BLE 已加密连接且无按键按下时周期性微幅唤醒指针。</div>
+    <div class="grid2" id="kaSummary"></div>
+    <div class="row">
+      <label style="font-size:.82rem;color:var(--muted)">间隔(s) <input id="kaInterval" type="number" min="5" max="300" value="18" style="width:90px;flex:none"></label>
+      <label style="font-size:.82rem;color:var(--muted)">TTL(s,0不限) <input id="kaTtl" type="number" min="0" max="86400" value="600" style="width:100px;flex:none"></label>
+      <label style="font-size:.82rem;color:var(--muted)">抖动(raw) <input id="kaJitter" type="number" min="1" max="256" value="48" style="width:90px;flex:none"></label>
+      <button class="ok" onclick="saveKeepAwake(true, false)">开启保活</button>
+      <button class="danger" onclick="saveKeepAwake(false, false)">关闭保活</button>
+      <button class="sec" onclick="saveKeepAwake(null, true)">保存默认(NVS)</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label style="font-size:.82rem;color:var(--muted)"><input id="hidWakeNudge" type="checkbox" checked style="width:auto;min-width:0;flex:none"> Tap唤醒微扰动</label>
+      <label style="font-size:.82rem;color:var(--muted)">Tap前延时(ms) <input id="hidPreDelay" type="number" min="10" max="500" value="80" style="width:86px;flex:none"></label>
+      <label style="font-size:.82rem;color:var(--muted)">Tap按住(ms) <input id="hidHoldMs" type="number" min="15" max="500" value="55" style="width:86px;flex:none"></label>
+      <label style="font-size:.82rem;color:var(--muted)">Swipe末端停顿(ms) <input id="hidSwipeEnd" type="number" min="0" max="1000" value="120" style="width:92px;flex:none"></label>
+      <button class="ok" onclick="saveHidDefaults()">保存 HID 默认参数</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -169,6 +190,22 @@ async function refreshStatus() {
     ];
     $('statusGrid').innerHTML = kvs.map(([k, v]) => `<div class="kv"><b>${k}</b>${v}</div>`).join('');
 
+    const kaState = d.keep_awake_enabled
+      ? ('开启 (剩余 ' + (d.keep_awake_ttl_sec ? (d.keep_awake_remaining_sec + 's') : '不限时') + ', 脉冲 ' + (d.keep_awake_pulses || 0) + ')')
+      : ('关闭 (累计脉冲 ' + (d.keep_awake_pulses || 0) + ')');
+    $('kaSummary').innerHTML = [
+      ['保活运行状态', kaState],
+      ['HID 默认参数', 'Nudge=' + (d.hid_tap_wake_nudge !== false) + ' | Pre=' + (d.hid_tap_pre_delay_ms ?? 80) + 'ms | Hold=' + (d.hid_tap_hold_ms ?? 55) + 'ms | SwipeEnd=' + (d.hid_swipe_hold_end_ms ?? 120) + 'ms'],
+    ].map(([k, v]) => `<div class="kv"><b>${k}</b>${v}</div>`).join('');
+    const ae = document.activeElement;
+    if (ae !== $('kaInterval') && d.keep_awake_interval_sec != null) $('kaInterval').value = d.keep_awake_interval_sec;
+    if (ae !== $('kaTtl') && d.keep_awake_ttl_sec != null) $('kaTtl').value = d.keep_awake_ttl_sec;
+    if (ae !== $('kaJitter') && d.keep_awake_jitter != null) $('kaJitter').value = d.keep_awake_jitter;
+    if (ae !== $('hidWakeNudge') && d.hid_tap_wake_nudge != null) $('hidWakeNudge').checked = !!d.hid_tap_wake_nudge;
+    if (ae !== $('hidPreDelay') && d.hid_tap_pre_delay_ms != null) $('hidPreDelay').value = d.hid_tap_pre_delay_ms;
+    if (ae !== $('hidHoldMs') && d.hid_tap_hold_ms != null) $('hidHoldMs').value = d.hid_tap_hold_ms;
+    if (ae !== $('hidSwipeEnd') && d.hid_swipe_hold_end_ms != null) $('hidSwipeEnd').value = d.hid_swipe_hold_end_ms;
+
     const slots = d.slots || [];
     $('quickSlot').innerHTML = slots.map(s =>
       `<option value="${s.slot}" ${s.active ? 'selected' : ''}>Slot ${s.slot} (${s.ble_name}) - ${s.name || ''}</option>`
@@ -203,6 +240,30 @@ async function renameSlot(slot) {
 
 async function clearBonds() {
   const r = await api('/api/ble/clear_bonds', 'POST', {});
+  log(r);
+  refreshStatus();
+}
+
+async function saveKeepAwake(enabled, persist) {
+  const payload = {
+    interval_sec: parseInt($('kaInterval').value, 10) || 18,
+    ttl_sec: parseInt($('kaTtl').value, 10) || 0,
+    jitter: parseInt($('kaJitter').value, 10) || 48,
+    persist: !!persist,
+  };
+  if (enabled !== null) payload.enabled = !!enabled;
+  const r = await api('/api/keep_awake', 'POST', payload);
+  log(r);
+  refreshStatus();
+}
+
+async function saveHidDefaults() {
+  const r = await api('/api/hid/config', 'POST', {
+    tap_wake_nudge: $('hidWakeNudge').checked,
+    tap_pre_delay_ms: parseInt($('hidPreDelay').value, 10) || 80,
+    tap_hold_ms: parseInt($('hidHoldMs').value, 10) || 55,
+    swipe_hold_end_ms: parseInt($('hidSwipeEnd').value, 10) || 0,
+  });
   log(r);
   refreshStatus();
 }

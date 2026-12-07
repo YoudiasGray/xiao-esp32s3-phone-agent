@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
+from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from vision.screen_capture import (  # noqa: E402
     default_live_dir,
     find_latest_live_frame,
@@ -123,6 +124,10 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   button.sec { background: #1e293b; border-color: #334155; }
   .pill { font-size: .78rem; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid var(--border); color: var(--muted); }
   .pill.ok { color: var(--ok); border-color: #16a34a66; }
+  .pill.warn { color: var(--warn); border-color: #f59e0b66; }
+  .nav { display: flex; gap: 6px; align-items: center; }
+  .nav a { text-decoration: none; font-size: .82rem; padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); background: #0f172a; }
+  .nav a.active { color: var(--text); border-color: var(--accent); background: #0ea5e922; }
   .layout { display: grid; grid-template-columns: minmax(300px, 430px) 1fr; gap: 16px; align-items: start; }
   @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
@@ -148,9 +153,17 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="header">
-  <h1>XIAO Phone Agent — 实时监控 & 审计排查台（关闭网页即退回纯后台）</h1>
+  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <h1>XIAO Phone Agent — 实时监控 & 审计排查台</h1>
+    <nav class="nav">
+      <a href="/" class="active">实时监控与审计</a>
+      <a href="/settings">平台设置</a>
+    </nav>
+  </div>
   <div class="controls">
     <span id="liveBadge" class="pill">LIVE: 等待画面</span>
+    <span id="keepAwakeBadge" class="pill" title="防锁屏保活状态">保活：关闭</span>
+    <button id="keepAwakeQuickBtn" class="sec" style="display:none" onclick="quickToggleKeepAwake()">开启保活</button>
     <button id="lanToggleBtn" class="sec" style="display:none" onclick="toggleLanAccess()">局域网访问：已关闭</button>
     <button id="pauseBtn" class="sec" onclick="togglePause()">暂停刷新</button>
     <button id="overlayBtn" class="sec" onclick="toggleOverlay()">隐藏操作标注</button>
@@ -191,13 +204,45 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 const $ = id => document.getElementById(id);
 let paused = false;
 let showOverlay = true;
+let overlayInitialized = false;
 let selectedSessionId = '';
 let latestOverlay = null;
 let lanEnabled = false;
+let keepAwakeEnabled = false;
+let refreshMs = 700;
+let refreshTimer = null;
 
 function togglePause() {
   paused = !paused;
   $('pauseBtn').textContent = paused ? '恢复刷新' : '暂停刷新';
+  if (!paused) scheduleRefresh();
+}
+
+function updateKeepAwakeUI(ka, mon) {
+  keepAwakeEnabled = !!(ka && ka.enabled);
+  const badge = $('keepAwakeBadge');
+  badge.textContent = keepAwakeEnabled
+    ? `保活：开启 (${ka.interval_sec || 18}s)`
+    : '保活：关闭';
+  badge.className = 'pill ' + (keepAwakeEnabled ? 'ok' : '');
+  const qbtn = $('keepAwakeQuickBtn');
+  if (mon && mon.is_localhost) {
+    qbtn.style.display = 'inline-block';
+    qbtn.textContent = keepAwakeEnabled ? '关闭保活' : '开启保活';
+  } else {
+    qbtn.style.display = 'none';
+  }
+}
+
+async function quickToggleKeepAwake() {
+  const r = await fetch('/api/keep_awake', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: !keepAwakeEnabled, apply_to_device: true }),
+  });
+  if (r.ok) {
+    await refreshAll();
+  }
 }
 
 function updateLanButton(mon) {
@@ -364,6 +409,18 @@ async function refreshAll() {
   if (r.ok) {
     const latest = await r.json();
     updateLanButton(latest.monitor);
+    const st = latest.settings || {};
+    updateKeepAwakeUI(st.keep_awake || {}, latest.monitor);
+    if (st.monitor) {
+      if (typeof st.monitor.refresh_ms === 'number' && st.monitor.refresh_ms >= 250) {
+        refreshMs = st.monitor.refresh_ms;
+      }
+      if (!overlayInitialized && typeof st.monitor.show_overlay_default === 'boolean') {
+        overlayInitialized = true;
+        showOverlay = st.monitor.show_overlay_default;
+        $('overlayBtn').textContent = showOverlay ? '隐藏操作标注' : '显示操作标注';
+      }
+    }
     const act = latest.latest_action || {};
     latestOverlay = act.overlay || null;
     $('latestBox').textContent = act.action
@@ -379,13 +436,376 @@ async function refreshAll() {
   await refreshSessionsList();
 }
 
-refreshAll();
-setInterval(() => { if (!paused) refreshAll(); }, 700);
+function scheduleRefresh() {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(async () => {
+    if (!paused) {
+      await refreshAll();
+    }
+    scheduleRefresh();
+  }, refreshMs);
+}
+
+refreshAll().then(scheduleRefresh);
 window.addEventListener('resize', drawOverlay);
 </script>
 </body>
 </html>
 """
+
+SETTINGS_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XIAO Phone Agent — 平台设置</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111827; --border: #1e293b; --text: #f8fafc;
+    --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); font-family: system-ui,-apple-system,sans-serif; }
+  .wrap { max-width: 1020px; margin: 0 auto; display: grid; gap: 14px; }
+  .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .header h1 { margin: 0; font-size: 1.15rem; color: var(--accent); }
+  .nav { display: flex; gap: 6px; align-items: center; }
+  .nav a { text-decoration: none; font-size: .82rem; padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); background: #0f172a; }
+  .nav a.active { color: var(--text); border-color: var(--accent); background: #0ea5e922; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: grid; gap: 10px; align-content: start; }
+  .card h2 { margin: 0; font-size: .98rem; color: var(--accent); }
+  .desc { margin: 0; font-size: .8rem; color: var(--muted); line-height: 1.5; }
+  label.field { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: .85rem; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 8px; }
+  label.field span.hint { display: block; font-size: .74rem; color: var(--muted); }
+  input[type="number"] { width: 108px; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #020617; color: var(--text); font: inherit; }
+  input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button { background: #1d4ed8; color: #fff; border: 1px solid #3b82f6; border-radius: 8px; padding: 8px 14px; cursor: pointer; font: inherit; font-size: .86rem; font-weight: 500; }
+  button.ok { background: #15803d; border-color: #22c55e; }
+  button.sec { background: #1e293b; border-color: #334155; }
+  button.danger { background: #991b1b; border-color: #dc2626; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .banner { padding: 10px 12px; border-radius: 8px; font-size: .84rem; border: 1px solid var(--border); background: #0f172a; color: var(--muted); display: none; }
+  .banner.show { display: block; }
+  .banner.ok { border-color: #16a34a88; color: #bbf7d0; background: #052e16; }
+  .banner.warn { border-color: #d9770688; color: #fde68a; background: #451a03; }
+  .banner.err { border-color: #dc262688; color: #fecaca; background: #450a0a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <h1>XIAO Phone Agent — 平台设置</h1>
+      <nav class="nav">
+        <a href="/">实时监控与审计</a>
+        <a href="/settings" class="active">平台设置</a>
+      </nav>
+    </div>
+    <span id="hostBadge" style="font-size:.78rem;color:var(--muted)">加载中...</span>
+  </div>
+
+  <div id="statusMsg" class="banner"></div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. 防锁屏保活 (Keep-Awake)</h2>
+      <p class="desc">开启后仅在 BLE 已加密连接且无按键按下时，按间隔微幅唤醒指针避免手机熄屏锁屏；开发板重启默认关闭。</p>
+      <label class="field">
+        <div>启用保活<span class="hint">立即切换当前保活状态</span></div>
+        <input id="ka_enabled" type="checkbox">
+      </label>
+      <label class="field">
+        <div>会话期间自动保活<span class="hint">session_start 开启，session_finish 自动关闭</span></div>
+        <input id="ka_auto_on_session" type="checkbox">
+      </label>
+      <label class="field">
+        <div>保活间隔 (秒)<span class="hint">范围 5 .. 300</span></div>
+        <input id="ka_interval_sec" type="number" min="5" max="300" step="1">
+      </label>
+      <label class="field">
+        <div>自动过期 TTL (秒)<span class="hint">范围 0 .. 86400（0 表示不自动过期）</span></div>
+        <input id="ka_ttl_sec" type="number" min="0" max="86400" step="10">
+      </label>
+      <label class="field">
+        <div>微扰动幅度 (raw)<span class="hint">范围 1 .. 256（原始坐标 0..32767）</span></div>
+        <input id="ka_jitter" type="number" min="1" max="256" step="1">
+      </label>
+    </div>
+
+    <div class="card">
+      <h2>2. HID 默认手势参数</h2>
+      <p class="desc">同步写入本机配置与 ESP32 NVS，作为 phone_tap / phone_swipe 缺省参数。</p>
+      <label class="field">
+        <div>Tap 唤醒微扰动 (wake_nudge)<span class="hint">先 ±64 唤醒 iOS AssistiveTouch 再定位点击</span></div>
+        <input id="hid_tap_wake_nudge" type="checkbox">
+      </label>
+      <label class="field">
+        <div>Tap 落点静置延时 (ms)<span class="hint">范围 10 .. 500</span></div>
+        <input id="hid_tap_pre_delay_ms" type="number" min="10" max="500" step="5">
+      </label>
+      <label class="field">
+        <div>Tap 按下持续时间 (ms)<span class="hint">范围 15 .. 500</span></div>
+        <input id="hid_tap_hold_ms" type="number" min="15" max="500" step="5">
+      </label>
+      <label class="field">
+        <div>Swipe 末端停顿 (ms)<span class="hint">范围 0 .. 1000（抬手前按住防惯性过冲）</span></div>
+        <input id="hid_swipe_hold_end_ms" type="number" min="0" max="1000" step="10">
+      </label>
+    </div>
+
+    <div class="card">
+      <h2>3. 长列表抓拍默认参数 (Scroll Capture)</h2>
+      <p class="desc">控制 scroll_capture_series 的步长比例、滑动耗时、稳定等待与重叠防漏检测。</p>
+      <label class="field">
+        <div>翻页步长比例 (step_ratio)<span class="hint">范围 0.15 .. 0.75</span></div>
+        <input id="sc_step_ratio" type="number" min="0.15" max="0.75" step="0.02">
+      </label>
+      <label class="field">
+        <div>滑动耗时 (duration_ms)<span class="hint">范围 150 .. 1500</span></div>
+        <input id="sc_duration_ms" type="number" min="150" max="1500" step="10">
+      </label>
+      <label class="field">
+        <div>翻页后静置 (settle_sec)<span class="hint">范围 0.2 .. 3.0 秒</span></div>
+        <input id="sc_settle_sec" type="number" min="0.2" max="3.0" step="0.05">
+      </label>
+      <label class="field">
+        <div>最小重叠阈值 (min_overlap_ratio)<span class="hint">范围 0.02 .. 0.40</span></div>
+        <input id="sc_min_overlap_ratio" type="number" min="0.02" max="0.40" step="0.01">
+      </label>
+      <label class="field">
+        <div>最大抓拍页数 (max_pages)<span class="hint">范围 1 .. 100</span></div>
+        <input id="sc_max_pages" type="number" min="1" max="100" step="1">
+      </label>
+    </div>
+
+    <div class="card">
+      <h2>4. 监控台与局域网访问</h2>
+      <p class="desc">设置监控页轮询间隔、默认操作标注显示，以及宿主机 LAN 监听时是否允许局域网查看。</p>
+      <label class="field" id="lanRow">
+        <div>开放局域网查看 (lan_enabled)<span class="hint">仅宿主机在 --host 0.0.0.0 时可切换</span></div>
+        <input id="mon_lan_enabled" type="checkbox">
+      </label>
+      <label class="field">
+        <div>页面刷新间隔 (refresh_ms)<span class="hint">范围 250 .. 5000 ms</span></div>
+        <input id="mon_refresh_ms" type="number" min="250" max="5000" step="50">
+      </label>
+      <label class="field">
+        <div>默认显示操作红框标注<span class="hint">打开监控页时的标注开关初始状态</span></div>
+        <input id="mon_show_overlay_default" type="checkbox">
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="actions">
+      <button id="saveApplyBtn" class="ok" onclick="saveSettings(true)">保存并应用到开发板</button>
+      <button id="saveLocalBtn" onclick="saveSettings(false)">仅保存本机配置</button>
+      <button id="resetBtn" class="danger" onclick="resetSettings()">恢复默认设置</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let isLocalhost = false;
+let canServeLan = false;
+
+function showBanner(msg, kind = 'ok') {
+  const el = $('statusMsg');
+  el.textContent = msg;
+  el.className = 'banner show ' + kind;
+}
+
+function applyToForm(data) {
+  const s = data.settings || {};
+  const ka = s.keep_awake || {};
+  const hid = s.hid || {};
+  const sc = s.scroll_capture || {};
+  const mon = s.monitor || {};
+  const m = data.monitor || {};
+
+  $('ka_enabled').checked = !!ka.enabled;
+  $('ka_auto_on_session').checked = !!ka.auto_on_session;
+  $('ka_interval_sec').value = ka.interval_sec ?? 18;
+  $('ka_ttl_sec').value = ka.ttl_sec ?? 600;
+  $('ka_jitter').value = ka.jitter ?? 48;
+
+  $('hid_tap_wake_nudge').checked = !!hid.tap_wake_nudge;
+  $('hid_tap_pre_delay_ms').value = hid.tap_pre_delay_ms ?? 80;
+  $('hid_tap_hold_ms').value = hid.tap_hold_ms ?? 55;
+  $('hid_swipe_hold_end_ms').value = hid.swipe_hold_end_ms ?? 120;
+
+  $('sc_step_ratio').value = sc.step_ratio ?? 0.44;
+  $('sc_duration_ms').value = sc.duration_ms ?? 520;
+  $('sc_settle_sec').value = sc.settle_sec ?? 0.85;
+  $('sc_min_overlap_ratio').value = sc.min_overlap_ratio ?? 0.08;
+  $('sc_max_pages').value = sc.max_pages ?? 30;
+
+  $('mon_refresh_ms').value = mon.refresh_ms ?? 700;
+  $('mon_show_overlay_default').checked = !!mon.show_overlay_default;
+
+  isLocalhost = !!m.is_localhost;
+  canServeLan = !!m.can_serve_lan;
+  $('lanRow').style.display = canServeLan ? 'flex' : 'none';
+  $('mon_lan_enabled').checked = !!m.lan_enabled;
+
+  $('hostBadge').textContent = isLocalhost ? '本机模式（可读写配置）' : '局域网只读模式';
+  $('saveApplyBtn').disabled = !isLocalhost;
+  $('saveLocalBtn').disabled = !isLocalhost;
+  $('resetBtn').disabled = !isLocalhost;
+  if (!isLocalhost) {
+    showBanner('当前为局域网访问，仅本机（localhost）允许修改或同步平台设置。', 'warn');
+  }
+}
+
+function collectPayload(applyToDevice) {
+  const payload = {
+    apply_to_device: !!applyToDevice,
+    settings: {
+      keep_awake: {
+        enabled: $('ka_enabled').checked,
+        auto_on_session: $('ka_auto_on_session').checked,
+        interval_sec: Number($('ka_interval_sec').value),
+        ttl_sec: Number($('ka_ttl_sec').value),
+        jitter: Number($('ka_jitter').value),
+      },
+      hid: {
+        tap_wake_nudge: $('hid_tap_wake_nudge').checked,
+        tap_pre_delay_ms: Number($('hid_tap_pre_delay_ms').value),
+        tap_hold_ms: Number($('hid_tap_hold_ms').value),
+        swipe_hold_end_ms: Number($('hid_swipe_hold_end_ms').value),
+      },
+      scroll_capture: {
+        step_ratio: Number($('sc_step_ratio').value),
+        duration_ms: Number($('sc_duration_ms').value),
+        settle_sec: Number($('sc_settle_sec').value),
+        min_overlap_ratio: Number($('sc_min_overlap_ratio').value),
+        max_pages: Number($('sc_max_pages').value),
+      },
+      monitor: {
+        refresh_ms: Number($('mon_refresh_ms').value),
+        show_overlay_default: $('mon_show_overlay_default').checked,
+      },
+    },
+  };
+  if (canServeLan) {
+    payload.lan_enabled = $('mon_lan_enabled').checked;
+  }
+  return payload;
+}
+
+async function loadSettings() {
+  try {
+    const r = await fetch('/api/settings');
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showBanner('加载设置失败：' + (d.error || r.status), 'err');
+      return;
+    }
+    applyToForm(d);
+  } catch (e) {
+    showBanner('加载设置失败：' + e, 'err');
+  }
+}
+
+async function saveSettings(applyToDevice) {
+  try {
+    const r = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(collectPayload(applyToDevice)),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showBanner('保存失败：' + (d.message || d.error || r.status), 'err');
+      return;
+    }
+    applyToForm(d);
+    if (applyToDevice) {
+      const sync = d.device_sync || {};
+      if (sync.ok) {
+        showBanner('本机配置已保存，并已成功同步到 XIAO 开发板。', 'ok');
+      } else {
+        showBanner('本机配置已保存，但开发板未连接或同步失败（离线不影响保存）。', 'warn');
+      }
+    } else {
+      showBanner('本机配置已保存。', 'ok');
+    }
+  } catch (e) {
+    showBanner('保存失败：' + e, 'err');
+  }
+}
+
+async function resetSettings() {
+  try {
+    const r = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reset: true }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      showBanner('恢复默认失败：' + (d.message || d.error || r.status), 'err');
+      return;
+    }
+    applyToForm(d);
+    showBanner('已恢复所有平台默认设置。', 'ok');
+  } catch (e) {
+    showBanner('恢复默认失败：' + e, 'err');
+  }
+}
+
+loadSettings();
+</script>
+</body>
+</html>
+"""
+
+
+def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort sync of keep_awake and hid defaults to XIAO hardware via XiaoTransport."""
+    try:
+        from mcp_server.transport import XiaoTransport
+
+        transport = XiaoTransport()
+        mode = str(payload.get("mode") or "all")
+        settings = payload.get("settings") or {}
+        ka = settings.get("keep_awake") or {}
+        hid = settings.get("hid") or {}
+        out: dict[str, Any] = {"ok": True}
+
+        if mode in ("all", "keep_awake") and ka:
+            ka_res = transport.request(
+                "keep_awake",
+                timeout=4.0,
+                enabled=bool(ka.get("enabled", False)),
+                interval_sec=int(ka.get("interval_sec", 18)),
+                ttl_sec=int(ka.get("ttl_sec", 600)),
+                jitter=int(ka.get("jitter", 48)),
+                persist=bool(payload.get("persist", mode == "all")),
+            )
+            out["keep_awake"] = ka_res
+            if not ka_res.get("ok"):
+                out["ok"] = False
+
+        if mode in ("all", "hid") and hid:
+            hid_res = transport.request(
+                "hid_config_set",
+                timeout=4.0,
+                tap_wake_nudge=bool(hid.get("tap_wake_nudge", True)),
+                tap_pre_delay_ms=int(hid.get("tap_pre_delay_ms", 80)),
+                tap_hold_ms=int(hid.get("tap_hold_ms", 55)),
+                swipe_hold_end_ms=int(hid.get("swipe_hold_end_ms", 120)),
+            )
+            out["hid"] = hid_res
+            if not hid_res.get("ok"):
+                out["ok"] = False
+
+        return out
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 class _MonitorState:
@@ -396,10 +816,21 @@ class _MonitorState:
         token: str = "",
         bind_host: str = "127.0.0.1",
         lan_enabled: bool | None = None,
+        settings_path: Path | str | None = None,
+        apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.live_dir = Path(live_dir) if live_dir is not None else default_live_dir()
         self.audit = AuditLogger(log_dir=log_dir)
+        resolved_settings = settings_path
+        if (
+            resolved_settings is None
+            and log_dir is not None
+            and not os.environ.get("XIAO_SETTINGS_PATH", "").strip()
+        ):
+            resolved_settings = Path(log_dir) / "platform_settings.json"
+        self.settings_store = PlatformSettingsStore(settings_path=resolved_settings)
+        self.apply_device_fn = apply_device_fn
         self.token = (token or "").strip()
         self.bind_host = bind_host
         self.can_serve_lan = not is_loopback_address(bind_host)
@@ -413,6 +844,20 @@ class _MonitorState:
         with self._lock:
             self._lan_enabled = bool(enabled)
             return self._lan_enabled
+
+    def sync_to_device(
+        self,
+        settings: dict[str, Any],
+        mode: str = "all",
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        payload = {"mode": mode, "persist": persist, "settings": settings}
+        fn = self.apply_device_fn or _default_apply_device
+        try:
+            res = fn(payload)
+            return res if isinstance(res, dict) else {"ok": bool(res)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
 
 def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
@@ -477,14 +922,38 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
             return False, False, bool(query_token)
 
+        def _read_json_body(self) -> dict[str, Any] | None:
+            raw_len = int(self.headers.get("Content-Length") or "0")
+            if raw_len <= 0:
+                return {}
+            if raw_len > 32768:
+                self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                return None
+            try:
+                parsed_body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                return parsed_body if isinstance(parsed_body, dict) else {}
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return None
+
+        @staticmethod
+        def _monitor_info(is_local: bool) -> dict[str, Any]:
+            return {
+                "is_localhost": is_local,
+                "can_serve_lan": state.can_serve_lan,
+                "lan_enabled": state.is_lan_enabled(),
+                "token_configured": bool(state.token),
+            }
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
             client_ip = self.client_address[0] if self.client_address else ""
             is_local = is_loopback_address(client_ip)
+            html_paths = ("/", "/index.html", "/settings")
 
             if not is_local and not state.is_lan_enabled():
-                if path in ("/", "/index.html"):
+                if path in html_paths:
                     self._send_bytes(
                         403,
                         "text/html; charset=utf-8",
@@ -503,7 +972,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
             authorized, from_query, bad_query = self._authorize(parsed)
             if not authorized:
-                if path in ("/", "/index.html"):
+                if path in html_paths:
                     err_html = '<div class="err">口令错误，请重试。</div>' if bad_query else ""
                     html = TOKEN_GATE_HTML.replace("__ERROR_BLOCK__", err_html)
                     self._send_bytes(401, "text/html; charset=utf-8", html.encode("utf-8"))
@@ -515,9 +984,10 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
             if from_query and state.token:
                 cookie_val = f"{TOKEN_COOKIE_NAME}={state.token}; HttpOnly; SameSite=Lax; Path=/"
                 cookie_headers.append(("Set-Cookie", cookie_val))
-                if path in ("/", "/index.html"):
+                if path in html_paths:
+                    target_loc = "/settings" if path == "/settings" else "/"
                     self.send_response(302)
-                    self.send_header("Location", "/")
+                    self.send_header("Location", target_loc)
                     self.send_header("Set-Cookie", cookie_val)
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", "0")
@@ -529,6 +999,27 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     200,
                     "text/html; charset=utf-8",
                     MONITOR_HTML.encode("utf-8"),
+                    extra_headers=cookie_headers,
+                )
+                return
+
+            if path == "/settings":
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    SETTINGS_HTML.encode("utf-8"),
+                    extra_headers=cookie_headers,
+                )
+                return
+
+            if path == "/api/settings":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "settings": state.settings_store.get(),
+                        "monitor": self._monitor_info(is_local),
+                    },
                     extra_headers=cookie_headers,
                 )
                 return
@@ -559,12 +1050,8 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                             "available": frame_path is not None,
                             "age_sec": age_sec,
                         },
-                        "monitor": {
-                            "is_localhost": is_local,
-                            "can_serve_lan": state.can_serve_lan,
-                            "lan_enabled": state.is_lan_enabled(),
-                            "token_configured": bool(state.token),
-                        },
+                        "monitor": self._monitor_info(is_local),
+                        "settings": state.settings_store.get(),
                         "latest_action": latest_action,
                         "latest_session": sessions[0] if sessions else None,
                     },
@@ -617,7 +1104,8 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path != "/api/lan_access":
+            path = parsed.path
+            if path not in ("/api/lan_access", "/api/settings", "/api/keep_awake"):
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
 
@@ -628,35 +1116,79 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     {
                         "ok": False,
                         "error": "localhost_only",
-                        "message": "仅允许本机修改局域网访问开关",
+                        "message": "仅允许本机修改监控台开关或平台设置",
                     },
                 )
                 return
 
-            raw_len = int(self.headers.get("Content-Length") or "0")
-            body: dict[str, Any] = {}
-            if 0 < raw_len <= 4096:
-                try:
-                    parsed_body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
-                    if isinstance(parsed_body, dict):
-                        body = parsed_body
-                except Exception:
-                    self._send_json(400, {"ok": False, "error": "invalid_json"})
-                    return
+            body = self._read_json_body()
+            if body is None:
+                return
 
-            if "enabled" in body:
-                new_val = state.set_lan_enabled(bool(body["enabled"]))
-            else:
-                new_val = state.set_lan_enabled(not state.is_lan_enabled())
+            if path == "/api/lan_access":
+                if "enabled" in body:
+                    new_val = state.set_lan_enabled(bool(body["enabled"]))
+                else:
+                    new_val = state.set_lan_enabled(not state.is_lan_enabled())
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "lan_enabled": new_val,
+                        "can_serve_lan": state.can_serve_lan,
+                    },
+                )
+                return
 
-            self._send_json(
-                200,
-                {
+            if path == "/api/settings":
+                if body.get("reset"):
+                    saved = state.settings_store.reset()
+                else:
+                    patch = body.get("settings")
+                    if not isinstance(patch, dict):
+                        patch = {
+                            k: body[k]
+                            for k in ("keep_awake", "hid", "scroll_capture", "monitor")
+                            if isinstance(body.get(k), dict)
+                        }
+                    saved = state.settings_store.update(patch)
+                if "lan_enabled" in body and state.can_serve_lan:
+                    state.set_lan_enabled(bool(body["lan_enabled"]))
+
+                resp_payload: dict[str, Any] = {
                     "ok": True,
-                    "lan_enabled": new_val,
-                    "can_serve_lan": state.can_serve_lan,
-                },
-            )
+                    "settings": saved,
+                    "monitor": self._monitor_info(True),
+                }
+                if body.get("apply_to_device"):
+                    resp_payload["device_sync"] = state.sync_to_device(
+                        saved, mode="all", persist=True
+                    )
+                self._send_json(200, resp_payload)
+                return
+
+            if path == "/api/keep_awake":
+                current_ka = state.settings_store.get()["keep_awake"]
+                ka_patch: dict[str, Any] = {}
+                for key in ("enabled", "auto_on_session", "interval_sec", "ttl_sec", "jitter"):
+                    if key in body and body[key] is not None:
+                        ka_patch[key] = body[key]
+                if not ka_patch:
+                    ka_patch["enabled"] = not bool(current_ka["enabled"])
+                saved = state.settings_store.update({"keep_awake": ka_patch})
+                resp_payload = {
+                    "ok": True,
+                    "keep_awake": saved["keep_awake"],
+                    "settings": saved,
+                }
+                if body.get("apply_to_device", True):
+                    resp_payload["device_sync"] = state.sync_to_device(
+                        saved,
+                        mode="keep_awake",
+                        persist=bool(body.get("persist", False)),
+                    )
+                self._send_json(200, resp_payload)
+                return
 
     return MonitorHandler
 
@@ -668,6 +1200,8 @@ def start_monitor_thread(
     log_dir: Path | str | None = None,
     token: str | None = None,
     lan_enabled: bool | None = None,
+    settings_path: Path | str | None = None,
+    apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Start Live Monitor HTTP server in a daemon thread (loopback bypasses token auth)."""
     resolved_token = (
@@ -679,6 +1213,8 @@ def start_monitor_thread(
         token=resolved_token,
         bind_host=host,
         lan_enabled=lan_enabled,
+        settings_path=settings_path,
+        apply_device_fn=apply_device_fn,
     )
     server = ThreadingHTTPServer((host, port), _make_handler(state))
     thread = threading.Thread(target=server.serve_forever, name="xiao-monitor", daemon=True)
@@ -697,6 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lan-disabled", action="store_true", help="Start listening on --host with LAN access toggled off until enabled locally.")
     parser.add_argument("--live-dir", default=None)
     parser.add_argument("--log-dir", default=None)
+    parser.add_argument("--settings-path", default=None)
     args = parser.parse_args(argv)
 
     srv = start_monitor_thread(
@@ -706,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=args.log_dir,
         token=args.token,
         lan_enabled=False if args.lan_disabled else None,
+        settings_path=args.settings_path,
     )
     bound_port = srv.server_address[1]
     print(f"Monitor dashboard listening at http://{args.host}:{bound_port}/", flush=True)

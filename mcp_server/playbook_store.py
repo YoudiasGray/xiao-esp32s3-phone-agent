@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
@@ -63,12 +64,13 @@ def _dedup_str_list(items: list[str] | None) -> list[str]:
 
 
 class PlaybookStore:
-    """Manage built-in and locally learned YAML playbooks."""
+    """Manage built-in, mounted external plugin, and locally learned playbooks."""
 
     def __init__(
         self,
         builtin_dir: Path | str | None = None,
         local_dir: Path | str | None = None,
+        plugin_dirs: Sequence[Path | str] | None = None,
     ) -> None:
         self.builtin_dir = Path(builtin_dir) if builtin_dir else DEFAULT_BUILTIN_DIR
         env_local = os.environ.get("XIAO_PLAYBOOKS_LOCAL_DIR", "").strip()
@@ -79,15 +81,31 @@ class PlaybookStore:
         else:
             self.local_dir = DEFAULT_LOCAL_DIR
 
-    def _load_yaml_dir(self, directory: Path, scope: str) -> dict[str, dict[str, Any]]:
+        if plugin_dirs is not None:
+            self.plugin_dirs = [Path(p) for p in plugin_dirs if str(p).strip()]
+        else:
+            env_plugins = os.environ.get("XIAO_PLAYBOOK_DIRS", "")
+            self.plugin_dirs = [
+                Path(p.strip()) for p in env_plugins.split(os.pathsep) if p.strip()
+            ]
+
+        # In-memory runtime outcome stats for read-only plugin playbooks so external
+        # plugin files are never mutated and plugin scope is never shadowed in local_dir.
+        self._plugin_runtime_stats: dict[str, dict[str, Any]] = {}
+
+    def _load_playbook_dir(
+        self, directory: Path, scope: str
+    ) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         if not directory.is_dir():
             return result
         for path in sorted(directory.iterdir()):
-            if path.suffix.lower() not in {".yaml", ".yml"} or not path.is_file():
+            suffix = path.suffix.lower()
+            if suffix not in {".yaml", ".yml", ".json"} or not path.is_file():
                 continue
             try:
-                raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+                text = path.read_text(encoding="utf-8")
+                raw = json.loads(text) if suffix == ".json" else yaml.safe_load(text)
             except Exception:
                 continue
             if not isinstance(raw, dict):
@@ -145,8 +163,14 @@ class PlaybookStore:
         return "medium"
 
     def _load_merged(self) -> dict[str, dict[str, Any]]:
-        merged = self._load_yaml_dir(self.builtin_dir, scope="builtin")
-        local = self._load_yaml_dir(self.local_dir, scope="local")
+        merged = self._load_playbook_dir(self.builtin_dir, scope="builtin")
+        for pdir in self.plugin_dirs:
+            plugins = self._load_playbook_dir(pdir, scope="plugin")
+            for pb_id, pb in plugins.items():
+                if pb_id in self._plugin_runtime_stats:
+                    pb.update(self._plugin_runtime_stats[pb_id])
+                merged[pb_id] = pb
+        local = self._load_playbook_dir(self.local_dir, scope="local")
         merged.update(local)
         return merged
 
@@ -171,10 +195,11 @@ class PlaybookStore:
         for pb in merged.values():
             if plat in {"ios", "android"} and pb["platform"] not in {plat, "any"}:
                 continue
-            if sc in {"builtin", "local"} and pb["scope"] != sc:
+            if sc in {"builtin", "local", "plugin"} and pb["scope"] != sc:
                 continue
             items.append(pb)
-        items.sort(key=lambda x: (0 if x["scope"] == "local" else 1, x["id"]))
+        scope_rank = {"local": 0, "plugin": 1, "builtin": 2}
+        items.sort(key=lambda x: (scope_rank.get(x["scope"], 3), x["id"]))
         return items
 
     def get_playbook(self, playbook_id: str) -> dict[str, Any] | None:
@@ -369,17 +394,41 @@ class PlaybookStore:
             int(pb["success_count"]), int(pb["fail_count"])
         )
 
+        if existing.get("scope") == "plugin":
+            overlay: dict[str, Any] = {
+                "success_count": pb["success_count"],
+                "fail_count": pb["fail_count"],
+                "pitfalls": list(pb["pitfalls"]),
+                "last_used_at": pb["last_used_at"],
+                "updated_at": pb["updated_at"],
+                "confidence": pb["confidence"],
+            }
+            if "last_outcome_note" in pb:
+                overlay["last_outcome_note"] = pb["last_outcome_note"]
+            self._plugin_runtime_stats[pb_id] = overlay
+            pb["scope"] = "plugin"
+            return {
+                "ok": True,
+                "read_only_plugin": True,
+                "persisted": False,
+                "playbook": pb,
+            }
+
         path = self._save_local(pb)
         pb["scope"] = "local"
         return {"ok": True, "path": str(path), "playbook": pb}
 
     def delete_playbook(self, playbook_id: str) -> dict[str, Any]:
         pb_id = (playbook_id or "").strip()
-        local_path = self.local_dir / f"{pb_id}.yaml"
-        if local_path.is_file():
-            local_path.unlink()
-            return {"ok": True, "deleted_id": pb_id, "scope": "local"}
-        builtin = self._load_yaml_dir(self.builtin_dir, scope="builtin")
+        for ext in (".yaml", ".yml", ".json"):
+            local_path = self.local_dir / f"{pb_id}{ext}"
+            if local_path.is_file():
+                local_path.unlink()
+                return {"ok": True, "deleted_id": pb_id, "scope": "local"}
+        builtin = self._load_playbook_dir(self.builtin_dir, scope="builtin")
         if pb_id in builtin:
             return {"ok": False, "error": "cannot_delete_builtin", "id": pb_id}
+        for pdir in self.plugin_dirs:
+            if pb_id in self._load_playbook_dir(pdir, scope="plugin"):
+                return {"ok": False, "error": "cannot_delete_plugin", "id": pb_id}
         return {"ok": False, "error": f"playbook_not_found: {pb_id}"}

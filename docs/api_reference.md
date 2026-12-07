@@ -1,6 +1,6 @@
 # 接口与协议参考（API & Protocol Reference）
 
-本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**19 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
+本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**27 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
 
 ---
 
@@ -19,15 +19,17 @@
 | `POST` | `/api/ble/rename` | `{"slot":2,"name":"主力机"}` | 修改槽位备注名 |
 | `POST` | `/api/ble/clear_bonds` | `{}` | 清除当前槽位蓝牙配对记录 |
 | `POST` | `/api/hid/mouse/goto` | `{"x":0.5,"y":0.5}` | 绝对坐标指针定位（不点击） |
-| `POST` | `/api/hid/tap` | `{"x":0.5,"y":0.5,"button":"left","count":1}` | 绝对坐标点击（兼容 iOS AssistiveTouch 分包先移后点） |
+| `POST` | `/api/hid/tap` | `{"x":0.5,"y":0.5,"button":"left","count":1,"wake_nudge":true,"pre_delay_ms":80,"hold_ms":55}` | 绝对坐标点击（支持 `wake_nudge` 微扰动唤醒 iOS AssistiveTouch 游标、`pre_delay_ms` 与 `hold_ms`） |
 | `POST` | `/api/hid/long_press` | `{"x":0.5,"y":0.5,"ms":700}` | 绝对坐标长按（`100..5000 ms`） |
-| `POST` | `/api/hid/swipe` | `{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350}` | 归一化平滑滑动（`80..3000 ms`） |
+| `POST` | `/api/hid/swipe` | `{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350,"hold_end_ms":120}` | 归一化平滑滑动（`80..3000 ms`，`hold_end_ms` `0..1000 ms` 末端按住防惯性，返回含 `hold_end_ms`） |
 | `POST` | `/api/hid/mouse/move` | `{"dx":40,"dy":-20,"wheel":0}` | 相对位移/滚轮（基于当前绝对坐标累加） |
 | `POST` | `/api/hid/mouse/click` | `{"button":"left","count":1}` | 在当前指针位置点击 |
 | `POST` | `/api/hid/mouse/drag` | `{"dx":0,"dy":-180,"steps":12}` | 基于当前位置的相对平滑拖拽 |
 | `POST` | `/api/hid/key/text` | `{"text":"Hello"}` | 发送 ASCII 字符串按键 |
 | `POST` | `/api/hid/key/tap` | `{"key":"SPACE","mods":["CMD"]}` | 发送单键或组合键（支持 `CTRL`/`SHIFT`/`ALT`/`CMD`/`WIN`/`GUI` 等） |
 | `POST` | `/api/hid/batch` | `{"steps":[{"cmd":"tap","x":0.5,"y":0.5},{"cmd":"wait","ms":200}]}` | 批量顺序执行多个 HID 动作与 `wait` |
+| `POST` | `/api/keep_awake` | `{"enabled":true,"interval_sec":18,"ttl_sec":600,"jitter":48,"persist":false}` | 控制防锁屏保活开关与参数（`interval_sec`: `5..300`, `ttl_sec`: `0..86400`, `jitter`: `1..256`） |
+| `POST` | `/api/hid/config` | `{"tap_wake_nudge":true,"tap_pre_delay_ms":80,"tap_hold_ms":55,"swipe_hold_end_ms":120}` | 配置并持久化 NVS 默认 HID 手势参数 |
 | `POST` | `/api/cmd` | `{"cmd":"ping"}` | 通用 JSON 指令直通入口 |
 
 ---
@@ -40,7 +42,7 @@
   - RX Characteristic（Write / Write-NR）：`6e400002-b5a3-f393-e0a9-e50e24dcca9e`
   - TX Characteristic（Read / Notify）：`6e400003-b5a3-f393-e0a9-e50e24dcca9e`
 - **常用指令 `cmd`**：
-  `ping`、`info` / `config_get`、`psram_test`、`led`、`wifi_scan`、`wifi_connect`、`wifi_status`、`wifi_forget`、`ble_status`、`ble_clear_bonds`、`set_slot`、`rename_slot`、`set_token`、`mouse_goto`、`tap`、`long_press`、`swipe`、`mouse_move`、`mouse_click`、`mouse_down`、`mouse_up`、`mouse_drag`、`key_tap`、`key_text`、`hid_batch`。
+  `ping`、`info` / `config_get`、`psram_test`、`led`、`wifi_scan`、`wifi_connect`、`wifi_status`、`wifi_forget`、`ble_status`、`ble_clear_bonds`、`set_slot`、`rename_slot`、`set_token`、`keep_awake`、`hid_config_set`、`mouse_goto`、`tap`、`long_press`、`swipe`、`mouse_move`、`mouse_click`、`mouse_down`、`mouse_up`、`mouse_drag`、`key_tap`、`key_text`、`hid_batch`。
 - **常见错误码**：`ble_not_connected`、`missing_xy`、`unsupported_key`、`unknown_hid_cmd`、`unknown_cmd`、`invalid_json: ...`。
 
 ---
@@ -48,36 +50,43 @@
 ## 3. MCP Server 工具清单（`python -m mcp_server.server`）
 
 - **Prompt**：`phone_agent_workflow(goal, platform="auto")`
-- **设备与视觉（3 个）**：
+- **设备与视觉（4 个）**：
   - `device_status()`
   - `switch_ble_slot(slot)`（支持 `1..15`）
   - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 支持 `auto|live|android|window`，返回 `[json_meta, Image]`
-- **物理蓝牙 HID 控制（7 个）**：
-  - `phone_tap(x, y, button="left", count=1)`
+  - `scroll_capture_series(note="", source="auto", target="", out_dir="", max_pages=None, x1=0.5, y1=None, x2=0.5, y2=None, duration_ms=None, hold_end_ms=None, settle_sec=None, top_ignore=0.10, bottom_ignore=0.14, right_ignore=0.06, min_overlap_ratio=None, max_backtracks=2, auto_crop=True, max_dim=1280)` — 长列表自动翻页抓拍原语（缺省从 `PlatformSettingsStore` 读取参数），带中间带触底检测、重叠率校验/过冲回拉补拍，输出 `logs/captures/<batch_id>/page_XXX.png` 与 `manifest.json`
+- **物理蓝牙 HID 与平台设置控制（11 个）**：
+  - `phone_tap(x, y, button="left", count=1, wake_nudge=None, pre_delay_ms=None, hold_ms=None)`（缺省读取 `PlatformSettingsStore.hid`）
   - `phone_long_press(x, y, ms=700, button="left")`
-  - `phone_swipe(x1, y1, x2, y2, duration_ms=350, button="left")`
+  - `phone_swipe(x1, y1, x2, y2, duration_ms=350, button="left", hold_end_ms=None)`（缺省读取 `PlatformSettingsStore.hid.swipe_hold_end_ms`）
   - `phone_goto(x, y)`
   - `phone_type_text(text)`
   - `phone_key_tap(key, mods=None)`
   - `phone_batch(steps)`
+  - `phone_spotlight_run(query, ime_commit=True, verify_capture=False, spotlight_wait_sec=0.45, search_wait_sec=0.45, ime_commit_wait_sec=0.18, launch_wait_sec=1.0, source="auto", target="", max_dim=1280)` — L2 确定性启动/快捷指令原语：`Cmd+Space` 唤起 Spotlight → `key_text` → `ENTER`（`ime_commit=True` 发双回车以提交 iOS 中文输入法），可选等待并截屏校验
+  - `phone_keep_awake(enabled=None, interval_sec=None, ttl_sec=None, jitter=None, persist=False)` — 控制并同步板端防锁屏保活
+  - `platform_settings_get()` — 读取 `logs/platform_settings.json` 当前配置
+  - `platform_settings_update(patch=None, reset=False, apply_to_device=False)` — 更新/重置平台参数（自动钳位），可选下发至开发板
 - **Android ADB 快捷工具（3 个）**：
   - `android_list_apps(third_party_only=True, keyword="", serial="")`
   - `android_launch_app(package, serial="")`
   - `android_foreground_app(serial="")`
 - **自学习 Playbook 引擎（6 个）**：
-  - `playbook_search(query, platform="any", limit=5)`
-  - `playbook_list(platform="any", scope="all")`
+  - `playbook_search(query, platform="any", limit=5)`（检索 `builtin` + `XIAO_PLAYBOOK_DIRS` 插件 + `local`）
+  - `playbook_list(platform="any", scope="all")`（支持 `scope: all|builtin|local|plugin`）
   - `playbook_get(playbook_id)`
   - `playbook_learn(title, platform, steps, triggers, summary="", playbook_id="", execution_mode="hid_ui_steps", preconditions=None, pitfalls=None, source="user_taught")`
-  - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`
-  - `playbook_delete(playbook_id)`
-- **执行审计与全链路日志（3 个，共 22 个工具）**：
-  - `session_start(request, platform="ios", analysis="", plan="", playbook_id="")`
-  - `session_finish(status="completed", actual_outcome="", lessons="", session_id="")`
+  - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`（只读 `plugin` 仅更新内存统计，不改写插件源文件）
+  - `playbook_delete(playbook_id)`（禁止删除 `builtin` 与 `plugin`）
+- **执行审计与全链路日志（3 个，共 27 个工具）**：
+  - `session_start(request, platform="ios", analysis="", plan="", playbook_id="")`（`auto_on_session=true` 时自动开启板端保活）
+  - `session_finish(status="completed", actual_outcome="", lessons="", session_id="")`（`auto_on_session=true` 时自动关闭板端保活）
   - `session_history(limit=10, session_id="")`
-- **本地前后台可视化监控台（`http://127.0.0.1:8765/`）**：
-  - `GET /`：手机实时画面 + 点击/滑动红框标注 + 会话分析/执行步骤/截图预览页
-  - `GET /api/live.jpg`、`GET /api/latest`、`GET /api/sessions`、`GET /api/sessions/<id>`、`GET /api/sessions/<id>/frames/<file>`
+- **本地前后台可视化监控台与配置中心（`http://127.0.0.1:8765/`）**：
+  - `GET /`：手机实时画面 + 点击/滑动红框标注 + 保活状态徽标 + 会话分析/执行步骤/截图预览页
+  - `GET /settings`：专用中文平台设置页（Keep-Awake、HID 默认值、Scroll Capture、监控台与局域网访问）
+  - `GET /api/live.jpg`、`GET /api/latest`（含 `settings`）、`GET /api/settings`、`GET /api/sessions`、`GET /api/sessions/<id>`、`GET /api/sessions/<id>/frames/<file>`
+  - `POST /api/settings`、`POST /api/keep_awake`、`POST /api/lan_access`（**严格仅限本机回环访问**，非本机返回 `403 localhost_only`）
 
 ---
 
