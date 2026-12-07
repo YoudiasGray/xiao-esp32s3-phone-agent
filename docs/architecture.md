@@ -55,8 +55,12 @@ flowchart LR
   - **自动触底停机**：连续帧中间带平均绝对差 `<= bottom_diff_threshold` 或归一化相关性 `>= 0.995` 时立即判定触底停机。
   - **重叠率校验与过冲回拉**：通过 `cv2.matchTemplate` 匹配上一帧底部窄带与下一帧上部区域，若重叠率低于 `min_overlap_ratio`（默认 `0.08`）且在 `max_backtracks` 配额内，自动执行一次温和反向回拉滑动并补拍一帧，输出不可变的 `logs/captures/<batch_id>/page_XXX.png` 与结构化 `manifest.json`。
 
-### 2.3 MCP 接口层与平台设置中心（`mcp_server/` + `vision/monitor_server.py`）
-- 使用官方 Python `mcp` SDK（兼容 v1 `FastMCP` 与 v2 `MCPServer`）通过 stdio 暴露 26 个工具和标准工作流 Prompt。
+### 2.3 MCP 接口层与分层路由架构（`mcp_server/` + `vision/monitor_server.py`）
+- 使用官方 Python `mcp` SDK（兼容 v1 `FastMCP` 与 v2 `MCPServer`）通过 stdio 暴露 27 个工具和标准工作流 Prompt。
+- **L1 → L2 → L3 分层执行路由**：
+  - **L1（Cloud API / ADB / 直连协议）**：存在后端直连接口或 Android ADB 确定性能力（`android_list_apps`、`android_launch_app`、`android_foreground_app` 等）时优先无 UI 直连执行。
+  - **L2（`Cmd+Space` Spotlight + 快捷指令 / 确定性键盘宏）**：在 iOS 打开应用或触发预置快捷指令时，通过确定性原语 `phone_spotlight_run` 一次性完成 `Cmd+Space` → `key_text` → `ENTER`（`ime_commit=True` 时发双回车以提交中文拼音输入法并触发 Top Hit），无需逐轮 VLM 看图翻页。
+  - **L3（视觉感知 + 物理 HID）**：进入应用内复杂交互页面后，结合 `capture_screen` / `scroll_capture_series`（“眼”）与 `phone_tap` / `phone_swipe` / `phone_long_press` / `phone_batch`（“手”）闭环执行并校验，再通过 `playbook_learn` 沉淀。
 - `capture_screen` 在一次工具调用中同时返回元信息 JSON 与 PNG `Image` 内容块，降低大模型往返开销；`scroll_capture_series` 将整套长列表分页抓拍与过冲校验封装为单次原子工具调用。
 - **线程安全平台设置中心（`mcp_server/settings_store.py`）**：通过 `PlatformSettingsStore` 将 `keep_awake`、`hid`、`scroll_capture`、`monitor` 4 组运行参数持久化至 `logs/platform_settings.json`（已写入 `.gitignore`），带严格类型与范围钳位。`phone_tap`、`phone_swipe`、`scroll_capture_series` 缺省自动读取该配置，且当 `keep_awake.auto_on_session=true` 时在 `session_start`/`session_finish` 自动启停板端保活。
 - **监控台与专用设置页（`GET /settings`）**：`vision/monitor_server.py` 提供 `/` 监控审计台与 `/settings` 暗色配置页，并在 `POST /api/settings`、`POST /api/keep_awake` 严格强制本机回环校验（非本机返回 `403 localhost_only`）。

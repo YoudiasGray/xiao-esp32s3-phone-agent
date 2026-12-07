@@ -51,6 +51,11 @@ def _summarize_result(action: str, result: Any) -> tuple[bool, str]:
             ).strip()
         if action in ("platform_settings_get", "platform_settings_update"):
             return True, action
+        if action == "phone_spotlight_run":
+            return True, (
+                f"query={result.get('query', '')} "
+                f"enters={result.get('enter_count', 0)}"
+            ).strip()
         if action == "android_list_apps":
             return True, f"count={result.get('count', 0)}"
         if action == "playbook_search":

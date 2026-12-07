@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -20,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from mcp_server import server as mcp_server_mod  # noqa: E402
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
 from vision.monitor_server import start_monitor_thread  # noqa: E402
@@ -37,6 +39,7 @@ EXPECTED_TOOLS = {
     "phone_type_text",
     "phone_key_tap",
     "phone_batch",
+    "phone_spotlight_run",
     "phone_keep_awake",
     "platform_settings_get",
     "platform_settings_update",
@@ -490,6 +493,83 @@ class PlaybookAndMcpTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_phone_spotlight_run_sequence_and_ime_commit(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                log_dir = Path(tmpdir) / "logs"
+                sample_png = Path(tmpdir) / "verified.png"
+                PilImage.new("RGB", (120, 200), (40, 120, 200)).save(sample_png)
+
+                calls: list[tuple[str, dict]] = []
+
+                async def _fake_arequest(cmd: str, **kwargs):
+                    calls.append((cmd, kwargs))
+                    return {"ok": True, "cmd": cmd}
+
+                async def _noop_sleep(_sec: float) -> None:
+                    return None
+
+                with (
+                    mock.patch.object(mcp_server_mod, "audit", AuditLogger(log_dir=log_dir)),
+                    mock.patch.object(mcp_server_mod.transport, "arequest", side_effect=_fake_arequest),
+                    mock.patch.object(mcp_server_mod.asyncio, "sleep", side_effect=_noop_sleep),
+                ):
+                    # 1. Default ime_commit=True -> Cmd+Space, key_text, double ENTER
+                    res_double = await mcp_server_mod.phone_spotlight_run("Settings")
+                    self.assertTrue(res_double["ok"])
+                    self.assertEqual(res_double["enter_count"], 2)
+                    self.assertEqual(
+                        calls,
+                        [
+                            ("key_tap", {"key": "SPACE", "mods": ["CMD"]}),
+                            ("key_text", {"text": "Settings", "timeout": 25.0}),
+                            ("key_tap", {"key": "ENTER"}),
+                            ("key_tap", {"key": "ENTER"}),
+                        ],
+                    )
+
+                    # 2. ime_commit=False -> single ENTER
+                    calls.clear()
+                    res_single = await mcp_server_mod.phone_spotlight_run(
+                        "MyShortcut", ime_commit=False
+                    )
+                    self.assertTrue(res_single["ok"])
+                    self.assertEqual(res_single["enter_count"], 1)
+                    self.assertEqual(
+                        calls,
+                        [
+                            ("key_tap", {"key": "SPACE", "mods": ["CMD"]}),
+                            ("key_text", {"text": "MyShortcut", "timeout": 25.0}),
+                            ("key_tap", {"key": "ENTER"}),
+                        ],
+                    )
+
+                    # 3. Empty query guard -> no transport call
+                    calls.clear()
+                    res_empty = await mcp_server_mod.phone_spotlight_run("   ")
+                    self.assertFalse(res_empty["ok"])
+                    self.assertEqual(res_empty["error"], "query_required")
+                    self.assertEqual(calls, [])
+
+                    # 4. verify_capture=True -> returns [json_payload, Image]
+                    calls.clear()
+                    with mock.patch.object(
+                        mcp_server_mod,
+                        "_capture_frame_for_source",
+                        return_value=({"ok": True, "source": "live_frame"}, str(sample_png)),
+                    ):
+                        res_cap = await mcp_server_mod.phone_spotlight_run(
+                            "Calendar", ime_commit=True, verify_capture=True
+                        )
+                    self.assertIsInstance(res_cap, list)
+                    self.assertEqual(len(res_cap), 2)
+                    meta = json.loads(res_cap[0])
+                    self.assertTrue(meta["ok"])
+                    self.assertEqual(meta["enter_count"], 2)
+                    self.assertTrue(meta["capture"]["ok"])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

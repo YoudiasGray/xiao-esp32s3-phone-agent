@@ -71,7 +71,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "mcp>=1.6.0" PyYAML Pillow numpy requests pyserial bleak
+          python -m pip install "mcp>=1.6.0" PyYAML Pillow numpy opencv-python-headless requests pyserial bleak
 
       - name: Verify cross-agent Skill bundle
         run: python scripts/install_skill.py --check

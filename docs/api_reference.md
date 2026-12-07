@@ -1,6 +1,6 @@
 # 接口与协议参考（API & Protocol Reference）
 
-本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**26 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
+本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**27 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
 
 ---
 
@@ -55,7 +55,7 @@
   - `switch_ble_slot(slot)`（支持 `1..15`）
   - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 支持 `auto|live|android|window`，返回 `[json_meta, Image]`
   - `scroll_capture_series(note="", source="auto", target="", out_dir="", max_pages=None, x1=0.5, y1=None, x2=0.5, y2=None, duration_ms=None, hold_end_ms=None, settle_sec=None, top_ignore=0.10, bottom_ignore=0.14, right_ignore=0.06, min_overlap_ratio=None, max_backtracks=2, auto_crop=True, max_dim=1280)` — 长列表自动翻页抓拍原语（缺省从 `PlatformSettingsStore` 读取参数），带中间带触底检测、重叠率校验/过冲回拉补拍，输出 `logs/captures/<batch_id>/page_XXX.png` 与 `manifest.json`
-- **物理蓝牙 HID 与平台设置控制（10 个）**：
+- **物理蓝牙 HID 与平台设置控制（11 个）**：
   - `phone_tap(x, y, button="left", count=1, wake_nudge=None, pre_delay_ms=None, hold_ms=None)`（缺省读取 `PlatformSettingsStore.hid`）
   - `phone_long_press(x, y, ms=700, button="left")`
   - `phone_swipe(x1, y1, x2, y2, duration_ms=350, button="left", hold_end_ms=None)`（缺省读取 `PlatformSettingsStore.hid.swipe_hold_end_ms`）
@@ -63,6 +63,7 @@
   - `phone_type_text(text)`
   - `phone_key_tap(key, mods=None)`
   - `phone_batch(steps)`
+  - `phone_spotlight_run(query, ime_commit=True, verify_capture=False, spotlight_wait_sec=0.45, search_wait_sec=0.45, ime_commit_wait_sec=0.18, launch_wait_sec=1.0, source="auto", target="", max_dim=1280)` — L2 确定性启动/快捷指令原语：`Cmd+Space` 唤起 Spotlight → `key_text` → `ENTER`（`ime_commit=True` 发双回车以提交 iOS 中文输入法），可选等待并截屏校验
   - `phone_keep_awake(enabled=None, interval_sec=None, ttl_sec=None, jitter=None, persist=False)` — 控制并同步板端防锁屏保活
   - `platform_settings_get()` — 读取 `logs/platform_settings.json` 当前配置
   - `platform_settings_update(patch=None, reset=False, apply_to_device=False)` — 更新/重置平台参数（自动钳位），可选下发至开发板
@@ -77,7 +78,7 @@
   - `playbook_learn(title, platform, steps, triggers, summary="", playbook_id="", execution_mode="hid_ui_steps", preconditions=None, pitfalls=None, source="user_taught")`
   - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`（只读 `plugin` 仅更新内存统计，不改写插件源文件）
   - `playbook_delete(playbook_id)`（禁止删除 `builtin` 与 `plugin`）
-- **执行审计与全链路日志（3 个，共 26 个工具）**：
+- **执行审计与全链路日志（3 个，共 27 个工具）**：
   - `session_start(request, platform="ios", analysis="", plan="", playbook_id="")`（`auto_on_session=true` 时自动开启板端保活）
   - `session_finish(status="completed", actual_outcome="", lessons="", session_id="")`（`auto_on_session=true` 时自动关闭板端保活）
   - `session_history(limit=10, session_id="")`

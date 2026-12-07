@@ -1,4 +1,15 @@
-"""Unified MCP Server exposing Track 1 (HID Hand), Track 2 (Screen Eye), and Playbook Memory."""
+"""Unified MCP Server exposing Track 1 (HID Hand), Track 2 (Screen Eye), and Playbook Memory.
+
+Layered Execution Routing (L1 -> L2 -> L3):
+- L1 (Cloud API / ADB / Direct Protocol): Zero-UI deterministic actions when available
+  (e.g., `android_list_apps`, `android_launch_app`, `android_foreground_app`, or plugin APIs).
+- L2 (`Cmd+Space` Spotlight + iOS Shortcuts / Deterministic Keyboard Macros): Prefer
+  `phone_spotlight_run` (Cmd+Space -> type target/shortcut -> Enter / IME double-Enter)
+  over visual home-screen paging whenever launching apps or triggering shortcuts on iOS.
+- L3 (Vision + Physical HID): Use `capture_screen` / `scroll_capture_series` ("Eye") paired
+  with `phone_tap` / `phone_swipe` / `phone_long_press` / `phone_batch` ("Hand") for
+  in-app visual navigation, verification, and `playbook_learn` knowledge distillation.
+"""
 
 from __future__ import annotations
 
@@ -38,10 +49,12 @@ logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 SERVER_INSTRUCTIONS = """
 你是连接到 Seeed Studio XIAO ESP32S3 Plus 物理手机控制硬件的 AI 手机自动化助手，同时拥有“手”（BLE 绝对坐标键鼠 HID + ADB）与“眼”（Android ADB 截屏 + iPhone/投屏窗口抓帧）。
 
-面对用户的自然语言手机控制需求，请严格遵循以下闭环原则：
+面对用户的自然语言手机控制需求，请严格遵循以下分层路由与闭环原则：
 1. 【先查记忆与状态】：优先调用 `playbook_search(query, platform)` 检索已沉淀的操作方案，并调用 `device_status()` 确认当前激活槽位、BLE 连接、ADB 设备与投屏窗口状态。
-2. 【明确决策：能做才做，不懂就问】：
-   - 若命中高/中置信度 Playbook，或结合 `capture_screen` 与现有工具能明确推导出安全、完整的操作步骤 → 逐步执行，并在关键步骤后截屏验证。
+2. 【分层路由决策（L1 → L2 → L3）】：
+   - **L1（直连协议 / Cloud API / ADB）**：有确定 API 或 Android `android_launch_app` / `android_list_apps` 时优先直连执行，零视觉往返。
+   - **L2（`Cmd+Space` Spotlight + 快捷指令 / 确定性键盘宏）**：在 iOS 打开应用或触发预置快捷指令时，优先调用 `phone_spotlight_run(query, ime_commit=True)` 一步完成 `Cmd+Space` → 输入名称 → 回车（含中文输入法双回车确认），避免逐轮看图翻页找图标。
+   - **L3（视觉感知 + 物理 HID）**：进入应用内复杂页面时，结合 `capture_screen` / `scroll_capture_series` 与 `phone_tap` / `phone_swipe` / `phone_batch` 逐步执行并在关键步骤后截屏验证。
    - 若**不知道如何做**（未命中 Playbook 且仅凭当前屏幕与工具无法确定安全、完整的操作入口/前置快捷指令/业务路径）→ **不要盲目乱点**！向用户简明说明已知状态与缺失信息，直接向用户提问确认具体操作方式。
 3. 【边用边沉淀，越用越聪明】：
    - 当用户告诉你正确操作方法，或你通过探索成功完成一个新流程后，立即调用 `playbook_learn(...)` 将触发词、步骤与注意事项保存到本地知识库（`playbooks/local/`）。
@@ -123,21 +136,13 @@ async def switch_ble_slot(slot: int) -> dict[str, Any]:
     return res
 
 
-@mcp.tool()
-async def capture_screen(
+async def _capture_frame_for_source(
     source: str = "auto",
     target: str = "",
     auto_crop: bool = True,
     max_dim: int = 1280,
-) -> Any:
-    """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|live|android|window），返回元信息与图像。"""
-    t0 = time.perf_counter()
-    req_args = {
-        "source": source,
-        "target": target,
-        "auto_crop": auto_crop,
-        "max_dim": max_dim,
-    }
+) -> tuple[dict[str, Any], str | None]:
+    """Capture a single screen frame for capture_screen / verify_capture."""
     src = (source or "auto").strip().lower()
     tgt = (target or "").strip()
 
@@ -228,24 +233,49 @@ async def capture_screen(
                     max_dim=max_dim,
                 )
             else:
-                err_obj = {
-                    "ok": False,
-                    "error": "no_capture_target_found",
-                    "capture_targets": targets,
-                    "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
-                }
-                await asyncio.to_thread(_record, "capture_screen", req_args, err_obj, t0)
-                return json.dumps(err_obj, ensure_ascii=False)
+                return (
+                    {
+                        "ok": False,
+                        "error": "no_capture_target_found",
+                        "capture_targets": targets,
+                        "hint": "未检测到实时后台投屏帧（python -m vision.headless_airplay）、在线 ADB 设备或投屏窗口。详见 docs/screen_capture_setup.md。",
+                    },
+                    None,
+                )
     else:
-        err_obj = {
-            "ok": False,
-            "error": f"invalid_source: {source} (expected auto|live|android|window)",
-        }
-        await asyncio.to_thread(_record, "capture_screen", req_args, err_obj, t0)
-        return json.dumps(err_obj, ensure_ascii=False)
+        return (
+            {
+                "ok": False,
+                "error": f"invalid_source: {source} (expected auto|live|android|window)",
+            },
+            None,
+        )
 
     res_dict = result.to_dict()
-    frame_to_save = result.path if (result.ok and result.path and Path(result.path).is_file()) else None
+    frame_to_save = (
+        result.path if (result.ok and result.path and Path(result.path).is_file()) else None
+    )
+    return res_dict, frame_to_save
+
+
+@mcp.tool()
+async def capture_screen(
+    source: str = "auto",
+    target: str = "",
+    auto_crop: bool = True,
+    max_dim: int = 1280,
+) -> Any:
+    """抓取当前手机屏幕画面并自动裁掉黑边（source: auto|live|android|window），返回元信息与图像。"""
+    t0 = time.perf_counter()
+    req_args = {
+        "source": source,
+        "target": target,
+        "auto_crop": auto_crop,
+        "max_dim": max_dim,
+    }
+    res_dict, frame_to_save = await _capture_frame_for_source(
+        source=source, target=target, auto_crop=auto_crop, max_dim=max_dim
+    )
     await asyncio.to_thread(_record, "capture_screen", req_args, res_dict, t0, frame_to_save)
     payload = json.dumps(res_dict, ensure_ascii=False)
     if frame_to_save:
@@ -485,6 +515,128 @@ async def phone_batch(steps: list[dict[str, Any]]) -> dict[str, Any]:
     res = await transport.arequest("hid_batch", steps=steps, timeout=30.0)
     await asyncio.to_thread(_record, "phone_batch", {"steps": steps}, res, t0)
     return res
+
+
+@mcp.tool()
+async def phone_spotlight_run(
+    query: str,
+    ime_commit: bool = True,
+    verify_capture: bool = False,
+    spotlight_wait_sec: float = 0.45,
+    search_wait_sec: float = 0.45,
+    ime_commit_wait_sec: float = 0.18,
+    launch_wait_sec: float = 1.0,
+    source: str = "auto",
+    target: str = "",
+    max_dim: int = 1280,
+) -> Any:
+    """L2 确定性启动/快捷指令原语：发送 Cmd+Space 唤起 Spotlight，输入名称并回车执行（ime_commit=True 时发送双回车以兼容 iOS 拼音输入法）。"""
+    t0 = time.perf_counter()
+    clean_query = (query or "").strip()
+    req_args: dict[str, Any] = {
+        "query": clean_query,
+        "ime_commit": bool(ime_commit),
+        "verify_capture": bool(verify_capture),
+        "spotlight_wait_sec": spotlight_wait_sec,
+        "search_wait_sec": search_wait_sec,
+        "ime_commit_wait_sec": ime_commit_wait_sec,
+        "launch_wait_sec": launch_wait_sec,
+        "source": source,
+        "target": target,
+        "max_dim": max_dim,
+    }
+    if not clean_query:
+        err_res = {"ok": False, "error": "query_required", "steps": []}
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, err_res, t0)
+        return err_res
+
+    executed: list[dict[str, Any]] = []
+
+    async def _run_hid(label: str, cmd: str, **kwargs: Any) -> dict[str, Any]:
+        r = await transport.arequest(cmd, **kwargs)
+        executed.append({"step": label, "cmd": cmd, "ok": bool(r.get("ok"))})
+        return r
+
+    r_spot = await _run_hid("open_spotlight", "key_tap", key="SPACE", mods=["CMD"])
+    if not r_spot.get("ok"):
+        out = {
+            "ok": False,
+            "error": r_spot.get("error") or "spotlight_hotkey_failed",
+            "query": clean_query,
+            "steps": executed,
+        }
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+        return out
+
+    if spotlight_wait_sec > 0:
+        await asyncio.sleep(min(5.0, float(spotlight_wait_sec)))
+
+    r_type = await _run_hid(
+        "type_query", "key_text", text=clean_query, timeout=25.0
+    )
+    if not r_type.get("ok"):
+        out = {
+            "ok": False,
+            "error": r_type.get("error") or "spotlight_type_failed",
+            "query": clean_query,
+            "steps": executed,
+        }
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+        return out
+
+    if search_wait_sec > 0:
+        await asyncio.sleep(min(5.0, float(search_wait_sec)))
+
+    r_enter1 = await _run_hid("enter_primary", "key_tap", key="ENTER")
+    if not r_enter1.get("ok"):
+        out = {
+            "ok": False,
+            "error": r_enter1.get("error") or "spotlight_enter_failed",
+            "query": clean_query,
+            "steps": executed,
+        }
+        await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+        return out
+
+    enter_count = 1
+    if ime_commit:
+        if ime_commit_wait_sec > 0:
+            await asyncio.sleep(min(3.0, float(ime_commit_wait_sec)))
+        r_enter2 = await _run_hid("enter_ime_commit", "key_tap", key="ENTER")
+        if not r_enter2.get("ok"):
+            out = {
+                "ok": False,
+                "error": r_enter2.get("error") or "spotlight_ime_commit_failed",
+                "query": clean_query,
+                "enter_count": enter_count,
+                "steps": executed,
+            }
+            await asyncio.to_thread(_record, "phone_spotlight_run", req_args, out, t0)
+            return out
+        enter_count = 2
+
+    out_res: dict[str, Any] = {
+        "ok": True,
+        "query": clean_query,
+        "ime_commit": bool(ime_commit),
+        "enter_count": enter_count,
+        "steps": executed,
+    }
+    frame_to_save: str | None = None
+    if verify_capture:
+        if launch_wait_sec > 0:
+            await asyncio.sleep(min(10.0, float(launch_wait_sec)))
+        cap_dict, frame_to_save = await _capture_frame_for_source(
+            source=source, target=target, auto_crop=True, max_dim=max_dim
+        )
+        out_res["capture"] = cap_dict
+
+    await asyncio.to_thread(
+        _record, "phone_spotlight_run", req_args, out_res, t0, frame_to_save
+    )
+    if frame_to_save:
+        return [json.dumps(out_res, ensure_ascii=False), Image(path=frame_to_save)]
+    return out_res
 
 
 @mcp.tool()
