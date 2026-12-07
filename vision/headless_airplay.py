@@ -9,8 +9,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
+from mcp_server.settings_store import PlatformSettingsStore
 from vision.screen_capture import default_live_dir, find_uxplay
 from vision.monitor_server import is_loopback_address, start_monitor_thread
 
@@ -143,10 +145,29 @@ def run_headless_airplay(
     ux_proc: subprocess.Popen[bytes] | None = None
     monitor_srv = None
     stopping = False
+    sup_lock = threading.Lock()
+    restart_timestamps: list[float] = []
+    supervisor_state: dict[str, object] = {
+        "status": "starting",
+        "pid": None,
+        "restart_count": 0,
+        "recent_restarts": 0,
+        "last_exit_code": None,
+        "last_restart_at": None,
+    }
+
+    def _snapshot_sup() -> dict[str, object]:
+        with sup_lock:
+            now = time.time()
+            recent = [t for t in restart_timestamps if now - t <= 300.0]
+            supervisor_state["recent_restarts"] = len(recent)
+            return dict(supervisor_state)
 
     def _shutdown(*_args: object) -> None:
         nonlocal stopping
         stopping = True
+        with sup_lock:
+            supervisor_state["status"] = "stopped"
         if ux_proc is not None and ux_proc.poll() is None:
             try:
                 ux_proc.terminate()
@@ -175,6 +196,7 @@ def run_headless_airplay(
                 live_dir=target_dir,
                 token=resolved_token,
                 lan_enabled=monitor_lan_enabled,
+                health_provider=_snapshot_sup,
             )
             bound_port = monitor_srv.server_address[1]
             print(
@@ -190,29 +212,82 @@ def run_headless_airplay(
                     flush=True,
                 )
 
-        ux_proc = subprocess.Popen(ux_cmd, env=env, creationflags=creationflags)
+        def _spawn_uxplay() -> subprocess.Popen[bytes]:
+            proc = subprocess.Popen(ux_cmd, env=env, creationflags=creationflags)
+            with sup_lock:
+                supervisor_state["pid"] = proc.pid
+                supervisor_state["status"] = "running"
+            return proc
+
+        ux_proc = _spawn_uxplay()
         time.sleep(0.5)
         if ux_proc.poll() is not None:
+            with sup_lock:
+                supervisor_state["last_exit_code"] = ux_proc.returncode
+                supervisor_state["status"] = "failed"
             print(
                 f"[headless-airplay] UxPlay exited early with code {ux_proc.returncode}",
                 file=sys.stderr,
                 flush=True,
             )
-            return ux_proc.returncode or 1
-
-        print(
-            f"[headless-airplay] READY: On iPhone Control Center -> Screen Mirroring -> select '{name}'.",
-            flush=True,
-        )
-
-        while not stopping:
-            if ux_proc.poll() is not None:
-                print(
-                    f"[headless-airplay] UxPlay exited with code {ux_proc.returncode}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if monitor_srv is None:
                 return ux_proc.returncode or 1
+        else:
+            print(
+                f"[headless-airplay] READY: On iPhone Control Center -> Screen Mirroring -> select '{name}'.",
+                flush=True,
+            )
+
+        settings_store = PlatformSettingsStore()
+        while not stopping:
+            if ux_proc is not None and ux_proc.poll() is not None:
+                code = ux_proc.returncode
+                with sup_lock:
+                    supervisor_state["last_exit_code"] = code
+                rec_cfg = settings_store.get().get("recovery", {})
+                auto_restart = bool(rec_cfg.get("uxplay_auto_restart", True))
+                max_restarts = int(rec_cfg.get("uxplay_max_restarts", 5))
+                now = time.time()
+                with sup_lock:
+                    restart_timestamps[:] = [t for t in restart_timestamps if now - t <= 300.0]
+                    recent_cnt = len(restart_timestamps)
+
+                if auto_restart and recent_cnt < max_restarts:
+                    backoff = min(15.0, float(2 ** min(4, recent_cnt)))
+                    with sup_lock:
+                        supervisor_state["status"] = "restarting"
+                    print(
+                        f"[headless-airplay] UxPlay exited ({code}); auto-restarting in {backoff:.0f}s "
+                        f"({recent_cnt + 1}/{max_restarts} in 5m)...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    wait_end = time.monotonic() + backoff
+                    while not stopping and time.monotonic() < wait_end:
+                        time.sleep(0.25)
+                    if stopping:
+                        break
+                    _clean_stale_frames(target_dir)
+                    ux_proc = _spawn_uxplay()
+                    with sup_lock:
+                        restart_timestamps.append(time.time())
+                        supervisor_state["restart_count"] = int(supervisor_state["restart_count"]) + 1
+                        supervisor_state["last_restart_at"] = time.time()
+                    print(
+                        f"[headless-airplay] UxPlay respawned (pid={ux_proc.pid}).",
+                        flush=True,
+                    )
+                else:
+                    with sup_lock:
+                        supervisor_state["status"] = "failed"
+                    ux_proc = None
+                    print(
+                        f"[headless-airplay] UxPlay stopped (code={code}); auto-restart disabled or limit reached.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if monitor_srv is None:
+                        return code or 1
             time.sleep(0.5)
     finally:
         if monitor_srv is not None:

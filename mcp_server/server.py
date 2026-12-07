@@ -35,10 +35,16 @@ from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
 from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
+from vision.recovery_guard import (  # noqa: E402
+    InterventionStore,
+    attempt_safe_airplay_reconnect,
+)
 from vision.screen_capture import (  # noqa: E402
     capture_android,
     capture_live_frame,
     capture_window,
+    default_live_dir,
+    find_latest_live_frame,
     list_targets,
 )
 from vision.scroll_capture import scroll_capture_series as _scroll_capture_series  # noqa: E402
@@ -794,6 +800,59 @@ async def playbook_record_outcome(
 async def playbook_delete(playbook_id: str) -> dict[str, Any]:
     """删除一条用户本地沉淀的 Playbook（禁止删除 builtin 内置基线方案）。"""
     return await asyncio.to_thread(store.delete_playbook, playbook_id)
+
+
+@mcp.tool()
+async def phone_check_connection(attempt_reconnect: bool = False) -> str:
+    """Check BLE HID link, AirPlay live frame health, active intervention popup, and optionally run safe reconnect."""
+    t0 = time.perf_counter()
+    st = await asyncio.to_thread(settings_store.get)
+    rec_cfg = st.get("recovery", {})
+    stale_thresh = int(rec_cfg.get("stale_frame_timeout_sec", 15))
+    cfg = await transport.arequest("config_get", timeout=4.0)
+    live_dir = default_live_dir()
+    frame_path, age_sec = await asyncio.to_thread(find_latest_live_frame, live_dir)
+    if frame_path is None and age_sec is None:
+        airplay_status = "no_frames"
+    elif age_sec is not None and age_sec <= stale_thresh:
+        airplay_status = "live"
+    else:
+        airplay_status = "stale"
+
+    inv_store = InterventionStore(log_dir=audit.sessions_dir.parent)
+    intervention = await asyncio.to_thread(inv_store.get_active)
+
+    reconnect_res: dict[str, Any] | None = None
+    if attempt_reconnect:
+        rc = await asyncio.to_thread(
+            attempt_safe_airplay_reconnect,
+            transport,
+            live_dir,
+            rec_cfg,
+            open_picker_even_if_blind=True,
+        )
+        reconnect_res = rc.to_dict()
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "ble": {
+            "connected": bool(cfg.get("ble_connected")),
+            "encrypted": bool(cfg.get("ble_encrypted")),
+            "slot": cfg.get("ble_slot"),
+        },
+        "airplay": {
+            "status": airplay_status,
+            "frame_age_sec": age_sec,
+            "stale_threshold_sec": stale_thresh,
+            "live_dir": str(live_dir),
+        },
+        "intervention": intervention,
+        "reconnect": reconnect_res,
+    }
+    await asyncio.to_thread(
+        _record, "phone_check_connection", {"attempt_reconnect": attempt_reconnect}, payload, t0
+    )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()

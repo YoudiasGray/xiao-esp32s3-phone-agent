@@ -56,6 +56,13 @@ def _summarize_result(action: str, result: Any) -> tuple[bool, str]:
                 f"query={result.get('query', '')} "
                 f"enters={result.get('enter_count', 0)}"
             ).strip()
+        if action == "phone_check_connection":
+            ap = result.get("airplay") or {}
+            ble = result.get("ble") or {}
+            return True, (
+                f"ble={ble.get('connected', False)} "
+                f"airplay={ap.get('status', 'unknown')}"
+            ).strip()
         if action == "android_list_apps":
             return True, f"count={result.get('count', 0)}"
         if action == "playbook_search":
