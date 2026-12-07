@@ -29,6 +29,7 @@ EXPECTED_TOOLS = {
     "device_status",
     "switch_ble_slot",
     "capture_screen",
+    "scroll_capture_series",
     "phone_tap",
     "phone_long_press",
     "phone_swipe",
@@ -75,6 +76,98 @@ class PlaybookAndMcpTests(unittest.TestCase):
             self.assertEqual(res["results"], [])
             self.assertTrue(res.get("guidance_hint"))
 
+    def test_playbook_plugin_dirs_mounting_and_readonly_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            local_dir = root / "local"
+            plugin_a = root / "plugin_a"
+            plugin_b = root / "plugin_b"
+            plugin_a.mkdir()
+            plugin_b.mkdir()
+
+            yaml_path = plugin_a / "wechat_export.yaml"
+            yaml_path.write_text(
+                "\n".join(
+                    [
+                        "id: plugin-wechat-contacts",
+                        "title: 导出微信联系人列表",
+                        "platform: ios",
+                        "execution_mode: hid_ui_steps",
+                        "summary: 使用 scroll_capture_series 抓取通讯录长列表",
+                        "triggers:",
+                        "  - 导出微信通讯录",
+                        "  - 微信联系人清单",
+                        "steps:",
+                        "  - action: scroll_capture_series",
+                        "    args: {max_pages: 10}",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            json_path = plugin_b / "crm_sync.json"
+            json_payload = {
+                "id": "plugin-crm-sync",
+                "title": "CRM 客户同步",
+                "platform": "android",
+                "execution_mode": "hybrid",
+                "summary": "打开 CRM 并同步客户",
+                "triggers": ["同步CRM客户", "crm sync"],
+                "steps": [{"action": "android_launch_app", "args": {"package": "com.example.crm"}}],
+            }
+            json_path.write_text(json.dumps(json_payload, ensure_ascii=False), encoding="utf-8")
+
+            env_val = f"{plugin_a}{os.pathsep}{plugin_b}"
+            orig_env = os.environ.get("XIAO_PLAYBOOK_DIRS")
+            os.environ["XIAO_PLAYBOOK_DIRS"] = env_val
+            try:
+                store = PlaybookStore(local_dir=local_dir)
+                plugins = store.list_playbooks(scope="plugin")
+                plugin_ids = {pb["id"] for pb in plugins}
+                self.assertEqual(plugin_ids, {"plugin-wechat-contacts", "plugin-crm-sync"})
+                self.assertTrue(all(pb["scope"] == "plugin" for pb in plugins))
+
+                # Searching finds mounted plugin playbooks seamlessly.
+                hit = store.search_playbooks("帮我导出微信通讯录", platform="ios")
+                self.assertTrue(hit["matched"])
+                self.assertEqual(hit["results"][0]["id"], "plugin-wechat-contacts")
+                self.assertEqual(hit["results"][0]["scope"], "plugin")
+
+                hit_json = store.search_playbooks("crm sync", platform="android")
+                self.assertTrue(hit_json["matched"])
+                self.assertEqual(hit_json["results"][0]["id"], "plugin-crm-sync")
+
+                # Deleting plugin playbook is blocked and external file stays intact.
+                del_res = store.delete_playbook("plugin-wechat-contacts")
+                self.assertFalse(del_res["ok"])
+                self.assertEqual(del_res["error"], "cannot_delete_plugin")
+                self.assertTrue(yaml_path.is_file())
+
+                # Recording outcome updates in-memory overlay without mutating external file or local_dir.
+                before_yaml = yaml_path.read_text(encoding="utf-8")
+                out_res = store.record_outcome(
+                    "plugin-wechat-contacts",
+                    success=True,
+                    note="plugin run ok",
+                    new_pitfall="需提前进入通讯录 Tab",
+                )
+                self.assertTrue(out_res["ok"])
+                self.assertTrue(out_res["read_only_plugin"])
+                self.assertFalse(out_res["persisted"])
+                self.assertEqual(out_res["playbook"]["scope"], "plugin")
+                self.assertEqual(out_res["playbook"]["success_count"], 1)
+                self.assertEqual(yaml_path.read_text(encoding="utf-8"), before_yaml)
+                self.assertFalse((local_dir / "plugin-wechat-contacts.yaml").exists())
+
+                fetched = store.get_playbook("plugin-wechat-contacts")
+                self.assertIsNotNone(fetched)
+                self.assertEqual(fetched["success_count"], 1)
+                self.assertIn("需提前进入通讯录 Tab", fetched["pitfalls"])
+            finally:
+                if orig_env is None:
+                    os.environ.pop("XIAO_PLAYBOOK_DIRS", None)
+                else:
+                    os.environ["XIAO_PLAYBOOK_DIRS"] = orig_env
+
     def test_playbook_learn_outcome_and_delete_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = PlaybookStore(local_dir=Path(tmpdir))
@@ -115,9 +208,28 @@ class PlaybookAndMcpTests(unittest.TestCase):
 
     def test_mcp_stdio_end_to_end(self) -> None:
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as logdir:
+            with (
+                tempfile.TemporaryDirectory() as tmpdir,
+                tempfile.TemporaryDirectory() as logdir,
+                tempfile.TemporaryDirectory() as plugdir,
+            ):
+                (Path(plugdir) / "sample_plugin.yaml").write_text(
+                    "\n".join(
+                        [
+                            "id: stdio-plugin-demo",
+                            "title: 插件演示导出",
+                            "platform: ios",
+                            "triggers:",
+                            "  - 插件演示导出",
+                            "steps:",
+                            "  - action: scroll_capture_series",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
                 env = os.environ.copy()
                 env["XIAO_PLAYBOOKS_LOCAL_DIR"] = tmpdir
+                env["XIAO_PLAYBOOK_DIRS"] = plugdir
                 env["XIAO_AUDIT_LOG_DIR"] = logdir
                 params = StdioServerParameters(
                     command=sys.executable,
@@ -137,7 +249,7 @@ class PlaybookAndMcpTests(unittest.TestCase):
                         prompt_names = {p.name for p in prompts_resp.prompts}
                         self.assertIn("phone_agent_workflow", prompt_names)
 
-                        # 1. Search built-in playbook
+                        # 1. Search built-in & mounted plugin playbooks
                         sr = await session.call_tool(
                             "playbook_search",
                             {"query": "获取当前已安装app清单", "platform": "android"},
@@ -145,6 +257,16 @@ class PlaybookAndMcpTests(unittest.TestCase):
                         sr_data = json.loads(sr.content[0].text)
                         self.assertTrue(sr_data["matched"])
                         self.assertEqual(sr_data["results"][0]["id"], "list-installed-apps-android")
+
+                        pl_plugin = await session.call_tool(
+                            "playbook_list", {"platform": "ios", "scope": "plugin"}
+                        )
+                        pl_plugin_data = json.loads(pl_plugin.content[0].text)
+                        self.assertTrue(pl_plugin_data["ok"])
+                        self.assertEqual(pl_plugin_data["count"], 1)
+                        self.assertEqual(
+                            pl_plugin_data["playbooks"][0]["id"], "stdio-plugin-demo"
+                        )
 
                         # 2. Learn + record outcome through live MCP tools
                         lr = await session.call_tool(

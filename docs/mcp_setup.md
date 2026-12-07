@@ -87,6 +87,8 @@ XIAO_TRANSPORT = "serial"
 | `XIAO_HTTP_TOKEN` | 空 | 若板端设置了 API Token，则填在此处 |
 | `XIAO_BLE_TARGET` | 自动扫描 `XIAO-HID*` | BLE 模式下指定目标设备名或 MAC |
 | `XIAO_PLAYBOOKS_LOCAL_DIR` | `playbooks/local` | 自定义本地自学习 Playbook 存储目录 |
+| `XIAO_PLAYBOOK_DIRS` | 空 | 挂载外部只读插件 Playbook 目录列表（按系统 `os.pathsep` 分隔，Windows 为 `;`、Linux/macOS 为 `:`，支持 `.yaml`/`.yml`/`.json`） |
+| `XIAO_CAPTURE_DIR` | `logs/captures` | `scroll_capture_series` 长列表分页抓拍输出根目录 |
 
 ---
 

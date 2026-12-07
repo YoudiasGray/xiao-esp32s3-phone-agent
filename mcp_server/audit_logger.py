@@ -38,6 +38,12 @@ def _summarize_result(action: str, result: Any) -> tuple[bool, str]:
             return False, str(result.get("error") or result.get("hint") or "failed")[:240]
         if action == "capture_screen":
             return True, f"{result.get('source', '')} {result.get('width', 0)}x{result.get('height', 0)}".strip()
+        if action == "scroll_capture_series":
+            return True, (
+                f"pages={result.get('page_count', 0)} "
+                f"backtracks={result.get('backtrack_count', 0)} "
+                f"reason={result.get('bottom_reason', '')}"
+            ).strip()
         if action == "android_list_apps":
             return True, f"count={result.get('count', 0)}"
         if action == "playbook_search":

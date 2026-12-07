@@ -727,13 +727,23 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         int32_t ty = normToAbs(y);
         uint8_t btn = parseMouseButton(req["button"] | "left");
         int count = constrain(static_cast<int>(req["count"] | 1), 1, 5);
-        // iOS AssistiveTouch ignores X/Y in reports that change button state:
-        // move pointer first, wait, then press/release at identical X/Y.
+        bool wakeNudge = req["wake_nudge"] | true;
+        int32_t preDelayMs = constrain(static_cast<int32_t>(req["pre_delay_ms"] | 80), 10, 500);
+        int32_t holdMs = constrain(static_cast<int32_t>(req["hold_ms"] | 55), 15, 500);
+        // iOS AssistiveTouch ignores X/Y in reports that change button state and may
+        // sleep/ignore a motionless report at the exact same coordinates:
+        // optionally send a tiny +/-64 raw nudge first, then settle at (tx, ty) before pressing.
+        if (wakeNudge) {
+            int32_t nudgeX = (tx + 64 <= ABS_MAX) ? (tx + 64) : (tx - 64);
+            int32_t nudgeY = (ty + 64 <= ABS_MAX) ? (ty + 64) : (ty - 64);
+            sendAbsMouseReport(currentMouseButtons, nudgeX, nudgeY, 0);
+            delay(45);
+        }
         sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
-        delay(30);
+        delay(preDelayMs);
         for (int i = 0; i < count; ++i) {
             sendAbsMouseReport(currentMouseButtons | btn, tx, ty, 0);
-            delay(35);
+            delay(holdMs);
             sendAbsMouseReport(currentMouseButtons, tx, ty, 0);
             if (i + 1 < count) delay(75);
         }
@@ -774,13 +784,14 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         int32_t ay2 = normToAbs(y2);
         uint8_t btn = parseMouseButton(req["button"] | "left");
         int32_t durationMs = constrain(static_cast<int32_t>(req["duration_ms"] | 350), 80, 3000);
+        int32_t holdEndMs = constrain(static_cast<int32_t>(req["hold_end_ms"] | 120), 0, 1000);
         uint8_t held = currentMouseButtons | btn;
         sendAbsMouseReport(currentMouseButtons, ax1, ay1, 0);
         delay(30);
         sendAbsMouseReport(held, ax1, ay1, 0);
         delay(35);
         glideAbsPointer(held, ax1, ay1, ax2, ay2, durationMs);
-        delay(25);
+        if (holdEndMs > 0) delay(holdEndMs);
         sendAbsMouseReport(currentMouseButtons, ax2, ay2, 0);
         resp["ok"] = true;
         resp["x1"] = x1;
@@ -788,6 +799,7 @@ static bool executeHidSingle(JsonVariantConst req, JsonObject resp) {
         resp["x2"] = x2;
         resp["y2"] = y2;
         resp["duration_ms"] = durationMs;
+        resp["hold_end_ms"] = holdEndMs;
         return true;
     }
     if (strcmp(cmd, "mouse_move") == 0) {

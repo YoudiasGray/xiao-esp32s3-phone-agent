@@ -29,6 +29,7 @@ from vision.screen_capture import (  # noqa: E402
     capture_window,
     list_targets,
 )
+from vision.scroll_capture import scroll_capture_series as _scroll_capture_series  # noqa: E402
 
 # MCP stdio uses stdout strictly for JSON-RPC messages; keep logs on stderr.
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
@@ -251,6 +252,99 @@ async def capture_screen(
 
 
 @mcp.tool()
+async def scroll_capture_series(
+    note: str = "",
+    source: str = "auto",
+    target: str = "",
+    out_dir: str = "",
+    max_pages: int = 20,
+    x1: float = 0.5,
+    y1: float = 0.72,
+    x2: float = 0.5,
+    y2: float = 0.30,
+    duration_ms: int = 420,
+    hold_end_ms: int = 150,
+    settle_sec: float = 0.55,
+    top_ignore: float = 0.10,
+    bottom_ignore: float = 0.14,
+    right_ignore: float = 0.06,
+    min_overlap_ratio: float = 0.08,
+    max_backtracks: int = 2,
+    auto_crop: bool = True,
+    max_dim: int = 1280,
+) -> dict[str, Any]:
+    """解耦长列表连续翻页截图原语：自动裁边分析中间内容带，检测触底停机与过冲回拉补拍，输出不可变目录与 manifest.json。"""
+    t0 = time.perf_counter()
+    req_args: dict[str, Any] = {
+        "note": note,
+        "source": source,
+        "target": target,
+        "out_dir": out_dir,
+        "max_pages": max_pages,
+        "x1": x1,
+        "y1": y1,
+        "x2": x2,
+        "y2": y2,
+        "duration_ms": duration_ms,
+        "hold_end_ms": hold_end_ms,
+        "settle_sec": settle_sec,
+        "top_ignore": top_ignore,
+        "bottom_ignore": bottom_ignore,
+        "right_ignore": right_ignore,
+        "min_overlap_ratio": min_overlap_ratio,
+        "max_backtracks": max_backtracks,
+        "auto_crop": auto_crop,
+        "max_dim": max_dim,
+    }
+
+    def _hid_swipe(
+        sx1: float,
+        sy1: float,
+        sx2: float,
+        sy2: float,
+        duration_ms: int = 420,
+        hold_end_ms: int = 150,
+    ) -> dict[str, Any]:
+        return transport.request(
+            "swipe",
+            x1=sx1,
+            y1=sy1,
+            x2=sx2,
+            y2=sy2,
+            duration_ms=duration_ms,
+            hold_end_ms=hold_end_ms,
+        )
+
+    res = await asyncio.to_thread(
+        _scroll_capture_series,
+        out_dir=out_dir or None,
+        source=source,
+        target=target,
+        note=note,
+        max_pages=max_pages,
+        x1=x1,
+        y1=y1,
+        x2=x2,
+        y2=y2,
+        duration_ms=duration_ms,
+        hold_end_ms=hold_end_ms,
+        settle_sec=settle_sec,
+        top_ignore=top_ignore,
+        bottom_ignore=bottom_ignore,
+        right_ignore=right_ignore,
+        min_overlap_ratio=min_overlap_ratio,
+        max_backtracks=max_backtracks,
+        auto_crop=auto_crop,
+        max_dim=max_dim,
+        swipe_fn=_hid_swipe,
+    )
+    await asyncio.to_thread(
+        _record, "scroll_capture_series", req_args, res, t0, None, note
+    )
+    return res
+
+
+@mcp.tool()
 async def phone_tap(
     x: float, y: float, button: str = "left", count: int = 1
 ) -> dict[str, Any]:
@@ -292,16 +386,25 @@ async def phone_swipe(
     y2: float,
     duration_ms: int = 350,
     button: str = "left",
+    hold_end_ms: int | None = 120,
 ) -> dict[str, Any]:
-    """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)。"""
+    """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)；末尾停留 hold_end_ms 抑制 iOS 惯性过冲。"""
     t0 = time.perf_counter()
-    res = await transport.arequest(
-        "swipe", x1=x1, y1=y1, x2=x2, y2=y2, duration_ms=duration_ms, button=button
-    )
+    req_kwargs: dict[str, Any] = {
+        "x1": x1,
+        "y1": y1,
+        "x2": x2,
+        "y2": y2,
+        "duration_ms": duration_ms,
+        "button": button,
+    }
+    if hold_end_ms is not None:
+        req_kwargs["hold_end_ms"] = hold_end_ms
+    res = await transport.arequest("swipe", **req_kwargs)
     await asyncio.to_thread(
         _record,
         "phone_swipe",
-        {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms, "button": button},
+        req_kwargs,
         res,
         t0,
     )
@@ -417,7 +520,7 @@ async def playbook_search(
 async def playbook_list(
     platform: str = "any", scope: str = "all"
 ) -> dict[str, Any]:
-    """列出内置与本地已沉淀的 Playbook 方案（scope: all|builtin|local）。"""
+    """列出内置、外部挂载插件与本地沉淀的 Playbook 方案（scope: all|builtin|local|plugin）。"""
     items = await asyncio.to_thread(
         store.list_playbooks, platform=platform, scope=scope
     )

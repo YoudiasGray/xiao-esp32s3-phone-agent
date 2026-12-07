@@ -1,6 +1,6 @@
 # 接口与协议参考（API & Protocol Reference）
 
-本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**19 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
+本文档汇总硬件 **HTTP REST API**、**USB 串口 / BLE GATT JSON-Line 协议**、**23 个 MCP 工具定义**、**CLI 工具用法**与 **Playbook YAML Schema**。
 
 ---
 
@@ -19,9 +19,9 @@
 | `POST` | `/api/ble/rename` | `{"slot":2,"name":"主力机"}` | 修改槽位备注名 |
 | `POST` | `/api/ble/clear_bonds` | `{}` | 清除当前槽位蓝牙配对记录 |
 | `POST` | `/api/hid/mouse/goto` | `{"x":0.5,"y":0.5}` | 绝对坐标指针定位（不点击） |
-| `POST` | `/api/hid/tap` | `{"x":0.5,"y":0.5,"button":"left","count":1}` | 绝对坐标点击（兼容 iOS AssistiveTouch 分包先移后点） |
+| `POST` | `/api/hid/tap` | `{"x":0.5,"y":0.5,"button":"left","count":1,"wake_nudge":true,"pre_delay_ms":80,"hold_ms":55}` | 绝对坐标点击（支持 `wake_nudge` 微扰动唤醒 iOS AssistiveTouch 游标、`pre_delay_ms` 与 `hold_ms`） |
 | `POST` | `/api/hid/long_press` | `{"x":0.5,"y":0.5,"ms":700}` | 绝对坐标长按（`100..5000 ms`） |
-| `POST` | `/api/hid/swipe` | `{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350}` | 归一化平滑滑动（`80..3000 ms`） |
+| `POST` | `/api/hid/swipe` | `{"x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2,"duration_ms":350,"hold_end_ms":120}` | 归一化平滑滑动（`80..3000 ms`，`hold_end_ms` `0..1000 ms` 末端按住防惯性，返回含 `hold_end_ms`） |
 | `POST` | `/api/hid/mouse/move` | `{"dx":40,"dy":-20,"wheel":0}` | 相对位移/滚轮（基于当前绝对坐标累加） |
 | `POST` | `/api/hid/mouse/click` | `{"button":"left","count":1}` | 在当前指针位置点击 |
 | `POST` | `/api/hid/mouse/drag` | `{"dx":0,"dy":-180,"steps":12}` | 基于当前位置的相对平滑拖拽 |
@@ -48,14 +48,15 @@
 ## 3. MCP Server 工具清单（`python -m mcp_server.server`）
 
 - **Prompt**：`phone_agent_workflow(goal, platform="auto")`
-- **设备与视觉（3 个）**：
+- **设备与视觉（4 个）**：
   - `device_status()`
   - `switch_ble_slot(slot)`（支持 `1..15`）
   - `capture_screen(source="auto", target="", auto_crop=True, max_dim=1280)` — 支持 `auto|live|android|window`，返回 `[json_meta, Image]`
+  - `scroll_capture_series(note="", source="auto", target="", out_dir="", max_pages=20, x1=0.5, y1=0.72, x2=0.5, y2=0.30, duration_ms=420, hold_end_ms=150, settle_sec=0.55, top_ignore=0.10, bottom_ignore=0.14, right_ignore=0.06, min_overlap_ratio=0.08, max_backtracks=2, auto_crop=True, max_dim=1280)` — 长列表自动翻页抓拍原语，带中间带触底检测、重叠率校验/过冲回拉补拍，输出 `logs/captures/<batch_id>/page_XXX.png` 与 `manifest.json`
 - **物理蓝牙 HID 控制（7 个）**：
   - `phone_tap(x, y, button="left", count=1)`
   - `phone_long_press(x, y, ms=700, button="left")`
-  - `phone_swipe(x1, y1, x2, y2, duration_ms=350, button="left")`
+  - `phone_swipe(x1, y1, x2, y2, duration_ms=350, button="left", hold_end_ms=120)`
   - `phone_goto(x, y)`
   - `phone_type_text(text)`
   - `phone_key_tap(key, mods=None)`
@@ -65,13 +66,13 @@
   - `android_launch_app(package, serial="")`
   - `android_foreground_app(serial="")`
 - **自学习 Playbook 引擎（6 个）**：
-  - `playbook_search(query, platform="any", limit=5)`
-  - `playbook_list(platform="any", scope="all")`
+  - `playbook_search(query, platform="any", limit=5)`（检索 `builtin` + `XIAO_PLAYBOOK_DIRS` 插件 + `local`）
+  - `playbook_list(platform="any", scope="all")`（支持 `scope: all|builtin|local|plugin`）
   - `playbook_get(playbook_id)`
   - `playbook_learn(title, platform, steps, triggers, summary="", playbook_id="", execution_mode="hid_ui_steps", preconditions=None, pitfalls=None, source="user_taught")`
-  - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`
-  - `playbook_delete(playbook_id)`
-- **执行审计与全链路日志（3 个，共 22 个工具）**：
+  - `playbook_record_outcome(playbook_id, success, note="", new_pitfall="")`（只读 `plugin` 仅更新内存统计，不改写插件源文件）
+  - `playbook_delete(playbook_id)`（禁止删除 `builtin` 与 `plugin`）
+- **执行审计与全链路日志（3 个，共 23 个工具）**：
   - `session_start(request, platform="ios", analysis="", plan="", playbook_id="")`
   - `session_finish(status="completed", actual_outcome="", lessons="", session_id="")`
   - `session_history(limit=10, session_id="")`

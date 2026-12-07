@@ -38,6 +38,7 @@ from vision.screen_capture import (
     find_adb,
     list_android_devices,
 )
+from vision.scroll_capture import scroll_capture_series
 
 
 class _SelfTestWindow(QWidget):
@@ -283,6 +284,132 @@ class ScreenCaptureTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    @staticmethod
+    def _build_synthetic_strip(width: int = 400, total_height: int = 2400) -> Image.Image:
+        strip = Image.new("RGB", (width, total_height), (245, 245, 245))
+        draw = ImageDraw.Draw(strip)
+        row_h = 40
+        for idx, y in enumerate(range(0, total_height, row_h)):
+            bg = (225 - (idx * 13) % 80, 230 - (idx * 17) % 80, 235 - (idx * 19) % 80)
+            draw.rectangle([16, y + 4, width - 36, y + row_h - 4], fill=bg, outline=(120, 120, 120))
+            draw.text((26, y + 14), f"ROW-{idx:03d}-{(idx * 97) % 899:03d}", fill=(15, 15, 15))
+            # Unique multi-block signature per row so every row is visually distinct.
+            for bit in range(5):
+                bx = 160 + bit * 38
+                if (idx >> bit) & 1:
+                    draw.rectangle([bx, y + 9, bx + 26, y + row_h - 9], fill=(25, 60 + bit * 25, 180 - bit * 20))
+                else:
+                    draw.ellipse([bx + 6, y + 14, bx + 20, y + 26], fill=(210 - bit * 20, 70, 50))
+        return strip
+
+    @staticmethod
+    def _render_viewport(
+        strip: Image.Image, offset_y: int, tick: int, vw: int = 400, vh: int = 800
+    ) -> Image.Image:
+        crop = strip.crop((0, offset_y, vw, offset_y + vh)).copy()
+        draw = ImageDraw.Draw(crop)
+        # Dynamic top status bar (within top_ignore=0.10 -> 80px)
+        draw.rectangle([0, 0, vw, 79], fill=(20, 24, 32))
+        draw.rectangle([20 + (tick * 17) % 200, 20, 60 + (tick * 17) % 200, 50], fill=(250, 200, 40))
+        # Fixed bottom search/home bar (within bottom_ignore=0.14 -> 112px)
+        draw.rectangle([0, vh - 112, vw, vh], fill=(28, 30, 36))
+        draw.rectangle([120, vh - 24, 280, vh - 16], fill=(200, 200, 200))
+        # Fixed right index scrubber (within right_ignore=0.06 -> 24px)
+        draw.rectangle([vw - 24, 80, vw, vh - 112], fill=(210, 210, 210))
+        return crop
+
+    def test_scroll_capture_series_normal_pagination_stops_at_bottom(self) -> None:
+        strip = self._build_synthetic_strip(width=400, total_height=1800)
+        max_offset = 1800 - 800
+        state = {"offset": 0, "tick": 0}
+
+        def _cap() -> Image.Image:
+            state["tick"] += 1
+            return self._render_viewport(strip, state["offset"], state["tick"])
+
+        def _swp(x1: float, y1: float, x2: float, y2: float, duration_ms: int = 420, hold_end_ms: int = 150):
+            # Middle band height is 608px; 420px step preserves ~31% overlap.
+            delta = 420 if y1 > y2 else -200
+            state["offset"] = max(0, min(max_offset, state["offset"] + delta))
+            return {"ok": True, "offset": state["offset"]}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            batch_dir = Path(tmpdir) / "batch_normal"
+            res = scroll_capture_series(
+                out_dir=batch_dir,
+                note="normal list pagination",
+                max_pages=10,
+                settle_sec=0.0,
+                capture_fn=_cap,
+                swipe_fn=_swp,
+                sleep_fn=lambda _: None,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["bottom_reached"])
+            self.assertIn("stagnant", res["bottom_reason"])
+            self.assertEqual(res["backtrack_count"], 0)
+            self.assertEqual(res["page_count"], 4)  # offsets: 0, 420, 840, 1000
+
+            manifest_path = Path(res["manifest_path"])
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["note"], "normal list pagination")
+            self.assertEqual(manifest["page_count"], 4)
+            self.assertTrue(manifest["bottom_reached"])
+            for idx, page in enumerate(manifest["pages"], start=1):
+                self.assertEqual(page["filename"], f"page_{idx:03d}.png")
+                self.assertTrue((batch_dir / page["filename"]).is_file())
+                self.assertFalse(page["is_backtrack"])
+                if idx > 1:
+                    self.assertGreaterEqual(page["overlap_ratio"], 0.08)
+
+    def test_scroll_capture_series_overshoot_triggers_backtrack(self) -> None:
+        strip = self._build_synthetic_strip(width=400, total_height=2600)
+        max_offset = 2600 - 800
+        state = {"offset": 0, "tick": 0, "swipes": 0}
+
+        def _cap() -> Image.Image:
+            state["tick"] += 1
+            return self._render_viewport(strip, state["offset"], state["tick"])
+
+        def _swp(x1: float, y1: float, x2: float, y2: float, duration_ms: int = 420, hold_end_ms: int = 150):
+            state["swipes"] += 1
+            if y1 > y2:
+                # First forward swipe deliberately overshoots past 608px middle band -> 0% overlap.
+                step = 740 if state["swipes"] == 1 else 420
+                state["offset"] = min(max_offset, state["offset"] + step)
+            else:
+                # Backtrack swipe recovers missed rows by pulling back 420px.
+                state["offset"] = max(0, state["offset"] - 420)
+            return {"ok": True, "offset": state["offset"]}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            batch_dir = Path(tmpdir) / "batch_overshoot"
+            res = scroll_capture_series(
+                out_dir=batch_dir,
+                note="overshoot recovery",
+                max_pages=12,
+                min_overlap_ratio=0.08,
+                max_backtracks=2,
+                settle_sec=0.0,
+                capture_fn=_cap,
+                swipe_fn=_swp,
+                sleep_fn=lambda _: None,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["bottom_reached"])
+            self.assertGreaterEqual(res["backtrack_count"], 1)
+
+            manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
+            pages = manifest["pages"]
+            self.assertTrue(pages[1].get("overshoot_detected"))
+            self.assertLess(pages[1]["overlap_ratio"], 0.08)
+            backtrack_pages = [p for p in pages if p.get("is_backtrack")]
+            self.assertEqual(len(backtrack_pages), res["backtrack_count"])
+            self.assertGreaterEqual(backtrack_pages[0]["overlap_ratio"], 0.08)
+            for p in pages:
+                self.assertTrue((batch_dir / p["filename"]).is_file())
 
 
 if __name__ == "__main__":
