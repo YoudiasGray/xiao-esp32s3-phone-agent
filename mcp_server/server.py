@@ -35,7 +35,10 @@ from mcp_server import android_tools  # noqa: E402
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.clipboard_store import DEFAULT_PUSH_SLOT, ClipboardStore  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
-from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
+from mcp_server.settings_store import (  # noqa: E402
+    PlatformSettingsStore,
+    extract_device_settings_patch,
+)
 from mcp_server.transport import XiaoTransport  # noqa: E402
 from vision.recovery_guard import (  # noqa: E402
     InterventionStore,
@@ -924,7 +927,7 @@ async def phone_keep_awake(
     interval_sec: int | None = None,
     ttl_sec: int | None = None,
     jitter: int | None = None,
-    persist: bool = False,
+    persist: bool = True,
 ) -> dict[str, Any]:
     """控制开发板蓝牙防锁屏保活（Keep-Awake）：在 BLE 已加密连接且空闲时周期性微幅唤醒指针。"""
     t0 = time.perf_counter()
@@ -950,6 +953,10 @@ async def phone_keep_awake(
         "persist": bool(persist),
     }
     res = await transport.arequest("keep_awake", timeout=5.0, **req_kwargs)
+    if isinstance(res, dict) and res.get("ok"):
+        confirmed_patch = extract_device_settings_patch(res)
+        if confirmed_patch:
+            await asyncio.to_thread(settings_store.update, confirmed_patch)
     await asyncio.to_thread(_record, "phone_keep_awake", req_kwargs, res, t0)
     return res
 
@@ -1004,6 +1011,13 @@ async def platform_settings_update(
                 swipe_hold_end_ms=int(hid["swipe_hold_end_ms"]),
             ),
         )
+        confirmed_patch: dict[str, dict[str, Any]] = {}
+        if isinstance(ka_res, dict) and ka_res.get("ok"):
+            confirmed_patch.update(extract_device_settings_patch(ka_res))
+        if isinstance(hid_res, dict) and hid_res.get("ok"):
+            confirmed_patch.update(extract_device_settings_patch(hid_res))
+        if confirmed_patch:
+            res["settings"] = await asyncio.to_thread(settings_store.update, confirmed_patch)
         res["device_sync"] = {
             "ok": bool(ka_res.get("ok") and hid_res.get("ok")),
             "keep_awake": ka_res,
@@ -1178,7 +1192,7 @@ async def session_start(
     )
     try:
         ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
-        if ka.get("auto_on_session"):
+        if ka.get("auto_on_session") and not ka.get("enabled"):
             await transport.arequest(
                 "keep_awake",
                 timeout=3.0,
@@ -1186,6 +1200,7 @@ async def session_start(
                 interval_sec=int(ka["interval_sec"]),
                 ttl_sec=int(ka["ttl_sec"]),
                 jitter=int(ka["jitter"]),
+                persist=False,
             )
     except Exception:
         pass
@@ -1209,8 +1224,8 @@ async def session_finish(
     )
     try:
         ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
-        if ka.get("auto_on_session"):
-            await transport.arequest("keep_awake", timeout=3.0, enabled=False)
+        if ka.get("auto_on_session") and not ka.get("enabled"):
+            await transport.arequest("keep_awake", timeout=3.0, enabled=False, persist=False)
     except Exception:
         pass
     return res

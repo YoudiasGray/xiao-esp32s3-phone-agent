@@ -201,6 +201,7 @@ def run_headless_airplay(
                 lan_enabled=monitor_lan_enabled,
                 health_provider=_snapshot_sup,
                 auto_report_anchor=should_report,
+                auto_sync_device=True,
             )
             bound_port = monitor_srv.server_address[1]
             print(

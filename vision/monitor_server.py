@@ -29,7 +29,10 @@ from mcp_server.clipboard_store import (  # noqa: E402
     MAX_CLIPBOARD_TEXT_LEN,
     ClipboardStore,
 )
-from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
+from mcp_server.settings_store import (  # noqa: E402
+    PlatformSettingsStore,
+    extract_device_settings_patch,
+)
 from vision.recovery_guard import (  # noqa: E402
     InterventionStore,
     attempt_safe_airplay_reconnect,
@@ -596,10 +599,18 @@ function togglePause() {
 function updateKeepAwakeUI(ka, mon) {
   keepAwakeEnabled = !!(ka && ka.enabled);
   const badge = $('keepAwakeBadge');
-  badge.textContent = keepAwakeEnabled
-    ? `保活：开启 (${ka.interval_sec || 18}s)`
+  const devSync = mon && mon.device_sync ? mon.device_sync : null;
+  const outOfSync = !!(devSync && devSync.in_sync === false);
+  const ttlNum = Number(ka && ka.ttl_sec != null ? ka.ttl_sec : 0);
+  const ttlLabel = ttlNum === 0 ? '永久' : `${ttlNum}s`;
+  let text = keepAwakeEnabled
+    ? `保活：开启 (${(ka && ka.interval_sec) || 18}s·${ttlLabel})`
     : '保活：关闭';
-  badge.className = 'pill ' + (keepAwakeEnabled ? 'ok' : '');
+  if (outOfSync) {
+    text += ' · 未同步芯片';
+  }
+  badge.textContent = text;
+  badge.className = 'pill ' + (outOfSync ? 'warn' : (keepAwakeEnabled ? 'ok' : ''));
   const qbtn = $('keepAwakeQuickBtn');
   if (mon && mon.is_localhost) {
     qbtn.style.display = 'inline-block';
@@ -613,7 +624,7 @@ async function quickToggleKeepAwake() {
   const r = await fetch('/api/keep_awake', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled: !keepAwakeEnabled, apply_to_device: true }),
+    body: JSON.stringify({ enabled: !keepAwakeEnabled, apply_to_device: true, persist: true }),
   });
   if (r.ok) {
     await refreshAll();
@@ -999,13 +1010,13 @@ SETTINGS_HTML = r"""<!DOCTYPE html>
   <div class="grid">
     <div class="card">
       <h2>1. 防锁屏保活 (Keep-Awake)</h2>
-      <p class="desc">开启后仅在 BLE 已加密连接且无按键按下时，按间隔微幅唤醒指针避免手机熄屏锁屏；开发板重启默认关闭。</p>
+      <p class="desc">参数与开关保存在 ESP32 NVS（断电重启与升级固件后仍保留），并与 PC 端双向同步；开启后在 BLE 已加密连接且空闲时微幅唤醒指针避免锁屏。</p>
       <label class="field">
-        <div>启用保活<span class="hint">立即切换当前保活状态</span></div>
+        <div>启用保活<span class="hint">立即切换并持久化到芯片 NVS</span></div>
         <input id="ka_enabled" type="checkbox">
       </label>
       <label class="field">
-        <div>会话期间自动保活<span class="hint">session_start 开启，session_finish 自动关闭</span></div>
+        <div>会话期间自动保活<span class="hint">仅当常驻保活关闭时，在会话起止临时开关</span></div>
         <input id="ka_auto_on_session" type="checkbox">
       </label>
       <label class="field">
@@ -1013,7 +1024,7 @@ SETTINGS_HTML = r"""<!DOCTYPE html>
         <input id="ka_interval_sec" type="number" min="5" max="300" step="1">
       </label>
       <label class="field">
-        <div>自动过期 TTL (秒)<span class="hint">范围 0 .. 86400（0 表示不自动过期）</span></div>
+        <div>自动过期 TTL (秒)<span class="hint">范围 0 .. 86400（默认 0，永久保活不自动过期）</span></div>
         <input id="ka_ttl_sec" type="number" min="0" max="86400" step="10">
       </label>
       <label class="field">
@@ -1141,6 +1152,7 @@ SETTINGS_HTML = r"""<!DOCTYPE html>
   <div class="card">
     <div class="actions">
       <button id="saveApplyBtn" class="ok" onclick="saveSettings(true)">保存并应用到开发板</button>
+      <button id="refreshDeviceBtn" onclick="loadSettings(true)">从开发板读取</button>
       <button id="saveLocalBtn" onclick="saveSettings(false)">仅保存本机配置</button>
       <button id="resetBtn" class="danger" onclick="resetSettings()">恢复默认设置</button>
     </div>
@@ -1169,7 +1181,7 @@ function applyToForm(data) {
   $('ka_enabled').checked = !!ka.enabled;
   $('ka_auto_on_session').checked = !!ka.auto_on_session;
   $('ka_interval_sec').value = ka.interval_sec ?? 18;
-  $('ka_ttl_sec').value = ka.ttl_sec ?? 600;
+  $('ka_ttl_sec').value = ka.ttl_sec ?? 0;
   $('ka_jitter').value = ka.jitter ?? 48;
 
   $('hid_tap_wake_nudge').checked = !!hid.tap_wake_nudge;
@@ -1264,15 +1276,21 @@ function collectPayload(applyToDevice) {
   return payload;
 }
 
-async function loadSettings() {
+async function loadSettings(manual = false) {
   try {
-    const r = await fetch('/api/settings');
+    const r = await fetch('/api/settings?refresh_device=1');
     const d = await r.json();
     if (!r.ok || !d.ok) {
       showBanner('加载设置失败：' + (d.error || r.status), 'err');
       return;
     }
     applyToForm(d);
+    const sync = d.device_sync || (d.monitor && d.monitor.device_sync) || null;
+    if (sync && sync.ok === false) {
+      showBanner('开发板当前未连接或读取失败，表单显示的是本机缓存配置（未同步芯片）。', 'warn');
+    } else if (manual && sync && sync.ok) {
+      showBanner('已从 XIAO 开发板同步最新 NVS 配置。', 'ok');
+    }
   } catch (e) {
     showBanner('加载设置失败：' + e, 'err');
   }
@@ -1311,7 +1329,7 @@ async function resetSettings() {
     const r = await fetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reset: true }),
+      body: JSON.stringify({ reset: true, apply_to_device: true }),
     });
     const d = await r.json();
     if (!r.ok || !d.ok) {
@@ -1319,7 +1337,12 @@ async function resetSettings() {
       return;
     }
     applyToForm(d);
-    showBanner('已恢复所有平台默认设置。', 'ok');
+    const sync = d.device_sync || {};
+    if (sync.ok) {
+      showBanner('已恢复默认设置并同步至 XIAO 开发板。', 'ok');
+    } else {
+      showBanner('已恢复本机默认设置，但开发板未连接或同步失败（未同步芯片）。', 'warn');
+    }
   } catch (e) {
     showBanner('恢复默认失败：' + e, 'err');
   }
@@ -1685,9 +1708,9 @@ def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
                 timeout=4.0,
                 enabled=bool(ka.get("enabled", False)),
                 interval_sec=int(ka.get("interval_sec", 18)),
-                ttl_sec=int(ka.get("ttl_sec", 600)),
+                ttl_sec=int(ka.get("ttl_sec", 0)),
                 jitter=int(ka.get("jitter", 48)),
-                persist=bool(payload.get("persist", mode == "all")),
+                persist=bool(payload.get("persist", True)),
             )
             out["keep_awake"] = ka_res
             if not ka_res.get("ok"):
@@ -1707,6 +1730,16 @@ def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
                 out["ok"] = False
 
         return out
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _default_read_device() -> dict[str, Any]:
+    """Best-effort read of live NVS keep_awake and HID defaults from XIAO hardware."""
+    try:
+        from mcp_server.transport import XiaoTransport
+
+        return XiaoTransport().request("ble_status", timeout=3.0)
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1945,6 +1978,7 @@ class _MonitorState:
         settings_path: Path | str | None = None,
         clipboard_path: Path | str | None = None,
         apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        read_device_fn: Callable[[], dict[str, Any]] | None = None,
         health_provider: Callable[[], dict[str, Any]] | None = None,
         reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         hid_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1973,6 +2007,7 @@ class _MonitorState:
             resolved_clipboard = Path(log_dir) / "clipboard_slots.json"
         self.clipboard_store = ClipboardStore(clipboard_path=resolved_clipboard)
         self.apply_device_fn = apply_device_fn
+        self.read_device_fn = read_device_fn
         self.health_provider = health_provider
         self.reconnect_fn = reconnect_fn
         self.hid_fn = hid_fn
@@ -1983,6 +2018,7 @@ class _MonitorState:
         self.advertise_url = (advertise_url or "").strip()
         self.anchor_device_fn = anchor_device_fn
         self._last_anchor_sync: dict[str, Any] | None = None
+        self._last_device_sync: dict[str, Any] | None = None
         self.can_serve_lan = not is_loopback_address(bind_host)
         self._lan_enabled = self.can_serve_lan if lan_enabled is None else bool(lan_enabled)
 
@@ -2028,19 +2064,94 @@ class _MonitorState:
             self._lan_enabled = bool(enabled)
             return self._lan_enabled
 
+    def get_device_sync_status(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._last_device_sync) if self._last_device_sync is not None else None
+
+    def sync_from_device(self) -> dict[str, Any]:
+        fn = self.read_device_fn or _default_read_device
+        try:
+            resp = fn()
+        except Exception as exc:
+            sync_info: dict[str, Any] = {
+                "ok": False,
+                "in_sync": False,
+                "source": "device_pull",
+                "synced_at": time.time(),
+                "error": str(exc),
+            }
+            with self._lock:
+                self._last_device_sync = dict(sync_info)
+            return sync_info
+
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            err = resp.get("error") if isinstance(resp, dict) else "invalid_device_response"
+            sync_info = {
+                "ok": False,
+                "in_sync": False,
+                "source": "device_pull",
+                "synced_at": time.time(),
+                "error": str(err or "device_read_failed"),
+            }
+            with self._lock:
+                self._last_device_sync = dict(sync_info)
+            return sync_info
+
+        patch = extract_device_settings_patch(resp)
+        if patch:
+            self.settings_store.update(patch)
+        sync_info = {
+            "ok": True,
+            "in_sync": True,
+            "source": "device_pull",
+            "synced_at": time.time(),
+            "ble_connected": bool(resp.get("ble_connected", False)),
+            "keep_awake_pulses": int(resp.get("keep_awake_pulses") or 0),
+            "keep_awake_remaining_sec": int(resp.get("keep_awake_remaining_sec") or 0),
+        }
+        with self._lock:
+            self._last_device_sync = dict(sync_info)
+        return sync_info
+
     def sync_to_device(
         self,
         settings: dict[str, Any],
         mode: str = "all",
-        persist: bool = False,
+        persist: bool = True,
     ) -> dict[str, Any]:
         payload = {"mode": mode, "persist": persist, "settings": settings}
         fn = self.apply_device_fn or _default_apply_device
         try:
-            res = fn(payload)
-            return res if isinstance(res, dict) else {"ok": bool(res)}
+            raw_res = fn(payload)
+            res = raw_res if isinstance(raw_res, dict) else {"ok": bool(raw_res)}
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            res = {"ok": False, "error": str(exc)}
+
+        if res.get("ok"):
+            confirmed_patch: dict[str, dict[str, Any]] = {}
+            for sub_key in ("keep_awake", "hid"):
+                sub = res.get(sub_key)
+                if isinstance(sub, dict) and sub.get("ok"):
+                    confirmed_patch.update(extract_device_settings_patch(sub))
+            if confirmed_patch:
+                self.settings_store.update(confirmed_patch)
+            sync_info: dict[str, Any] = {
+                "ok": True,
+                "in_sync": True,
+                "source": "pc_push",
+                "synced_at": time.time(),
+            }
+        else:
+            sync_info = {
+                "ok": False,
+                "in_sync": False,
+                "source": "pc_push",
+                "synced_at": time.time(),
+                "error": str(res.get("error") or "sync_failed"),
+            }
+        with self._lock:
+            self._last_device_sync = dict(sync_info)
+        return res
 
     def execute_remote_hid(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         hid_cfg = self.settings_store.get().get("hid", {})
@@ -2399,6 +2510,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 "lan_enabled": state.is_lan_enabled(),
                 "token_configured": bool(state.token),
                 "anchor_sync": state.get_last_anchor_sync(),
+                "device_sync": state.get_device_sync_status(),
             }
 
         def do_GET(self) -> None:  # noqa: N802
@@ -2528,12 +2640,17 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     return
 
             if path == "/api/settings":
+                qs = parse_qs(parsed.query)
+                refresh_flag = (qs.get("refresh_device") or [""])[0].strip().lower()
+                if refresh_flag in ("1", "true", "yes"):
+                    state.sync_from_device()
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "settings": state.settings_store.get(),
                         "monitor": self._monitor_info(is_local),
+                        "device_sync": state.get_device_sync_status(),
                     },
                     extra_headers=cookie_headers,
                 )
@@ -2750,6 +2867,8 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     resp_payload["device_sync"] = state.sync_to_device(
                         saved, mode="all", persist=True
                     )
+                    resp_payload["settings"] = state.settings_store.get()
+                    resp_payload["monitor"] = self._monitor_info(True)
                 self._send_json(200, resp_payload)
                 return
 
@@ -2771,8 +2890,12 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     resp_payload["device_sync"] = state.sync_to_device(
                         saved,
                         mode="keep_awake",
-                        persist=bool(body.get("persist", False)),
+                        persist=bool(body.get("persist", True)),
                     )
+                    refreshed = state.settings_store.get()
+                    resp_payload["settings"] = refreshed
+                    resp_payload["keep_awake"] = refreshed["keep_awake"]
+                    resp_payload["monitor"] = self._monitor_info(True)
                 self._send_json(200, resp_payload)
                 return
 
@@ -2816,12 +2939,14 @@ def start_monitor_thread(
     settings_path: Path | str | None = None,
     clipboard_path: Path | str | None = None,
     apply_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    read_device_fn: Callable[[], dict[str, Any]] | None = None,
     health_provider: Callable[[], dict[str, Any]] | None = None,
     reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     hid_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     advertise_url: str = "",
     auto_report_anchor: bool = False,
     anchor_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    auto_sync_device: bool = False,
 ) -> ThreadingHTTPServer:
     """Start Live Monitor HTTP server in a daemon thread (loopback bypasses token auth)."""
     resolved_token = (
@@ -2836,6 +2961,7 @@ def start_monitor_thread(
         settings_path=settings_path,
         clipboard_path=clipboard_path,
         apply_device_fn=apply_device_fn,
+        read_device_fn=read_device_fn,
         health_provider=health_provider,
         reconnect_fn=reconnect_fn,
         hid_fn=hid_fn,
@@ -2847,10 +2973,17 @@ def start_monitor_thread(
     state.bound_port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, name="xiao-monitor", daemon=True)
     thread.start()
-    if auto_report_anchor:
+    if auto_sync_device or auto_report_anchor:
+        def _startup_sync() -> None:
+            # Serialize serial access so device pull and anchor report never contend on COM port.
+            if auto_sync_device:
+                state.sync_from_device()
+            if auto_report_anchor:
+                state.sync_monitor_anchor()
+
         threading.Thread(
-            target=state.sync_monitor_anchor,
-            name="xiao-anchor-sync",
+            target=_startup_sync,
+            name="xiao-startup-sync",
             daemon=True,
         ).start()
     return server
@@ -2867,6 +3000,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lan-disabled", action="store_true", help="Start listening on --host with LAN access toggled off until enabled locally.")
     parser.add_argument("--advertise-url", default="", help="Explicit PC monitor base URL reported to ESP32 anchor (overrides auto-detected LAN IP).")
     parser.add_argument("--no-report-anchor", action="store_true", help="Do not auto-report monitor URL to ESP32 on startup.")
+    parser.add_argument("--no-sync-device", action="store_true", help="Do not pull NVS settings from ESP32 on startup.")
     parser.add_argument("--live-dir", default=None)
     parser.add_argument("--log-dir", default=None)
     parser.add_argument("--settings-path", default=None)
@@ -2889,6 +3023,7 @@ def main(argv: list[str] | None = None) -> int:
         settings_path=args.settings_path,
         advertise_url=args.advertise_url,
         auto_report_anchor=should_report,
+        auto_sync_device=not args.no_sync_device,
     )
     bound_port = srv.server_address[1]
     print(f"Monitor dashboard listening at http://{args.host}:{bound_port}/", flush=True)

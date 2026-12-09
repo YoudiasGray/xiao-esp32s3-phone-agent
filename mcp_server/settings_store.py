@@ -18,7 +18,7 @@ DEFAULT_PLATFORM_SETTINGS: dict[str, dict[str, Any]] = {
         "enabled": False,
         "auto_on_session": True,
         "interval_sec": 18,
-        "ttl_sec": 600,
+        "ttl_sec": 0,
         "jitter": 48,
     },
     "hid": {
@@ -308,6 +308,41 @@ def sanitize_platform_settings(
         "monitor": monitor,
         "recovery": recovery,
     }
+
+
+def extract_device_settings_patch(resp: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract normalized keep_awake and hid settings patches from a chip response."""
+    if not isinstance(resp, dict):
+        return {}
+    patch: dict[str, dict[str, Any]] = {}
+    ka_map = {
+        "keep_awake_enabled": "enabled",
+        "keep_awake_interval_sec": "interval_sec",
+        "keep_awake_ttl_sec": "ttl_sec",
+        "keep_awake_jitter": "jitter",
+    }
+    ka_patch = {
+        dst: resp[src]
+        for src, dst in ka_map.items()
+        if src in resp and resp[src] is not None
+    }
+    if ka_patch:
+        patch["keep_awake"] = ka_patch
+
+    hid_map = {
+        "hid_tap_wake_nudge": "tap_wake_nudge",
+        "hid_tap_pre_delay_ms": "tap_pre_delay_ms",
+        "hid_tap_hold_ms": "tap_hold_ms",
+        "hid_swipe_hold_end_ms": "swipe_hold_end_ms",
+    }
+    hid_patch = {
+        dst: resp[src]
+        for src, dst in hid_map.items()
+        if src in resp and resp[src] is not None
+    }
+    if hid_patch:
+        patch["hid"] = hid_patch
+    return patch
 
 
 class PlatformSettingsStore:

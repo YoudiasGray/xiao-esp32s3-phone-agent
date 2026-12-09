@@ -684,6 +684,87 @@ class PlaybookAndMcpTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_keep_awake_persist_default_and_session_guard(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                store = mcp_server_mod.PlatformSettingsStore(
+                    settings_path=root / "platform_settings.json"
+                )
+                audit = AuditLogger(log_dir=root / "logs")
+                calls: list[tuple[str, dict]] = []
+
+                async def _fake_arequest(cmd: str, timeout: float = 5.0, **kwargs):
+                    del timeout
+                    calls.append((cmd, kwargs))
+                    return {
+                        "ok": True,
+                        "cmd": cmd,
+                        "persisted": bool(kwargs.get("persist", False)),
+                        "keep_awake_enabled": bool(kwargs.get("enabled", False)),
+                        "keep_awake_interval_sec": int(kwargs.get("interval_sec", 18)),
+                        "keep_awake_ttl_sec": int(kwargs.get("ttl_sec", 0)),
+                        "keep_awake_jitter": int(kwargs.get("jitter", 48)),
+                    }
+
+                with (
+                    mock.patch.object(mcp_server_mod, "settings_store", store),
+                    mock.patch.object(mcp_server_mod, "audit", audit),
+                    mock.patch.object(
+                        mcp_server_mod.transport, "arequest", side_effect=_fake_arequest
+                    ),
+                ):
+                    # 1. Default ttl_sec == 0 & phone_keep_awake defaults persist=True
+                    self.assertEqual(store.get()["keep_awake"]["ttl_sec"], 0)
+                    res = await mcp_server_mod.phone_keep_awake(
+                        enabled=True, interval_sec=20
+                    )
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["persisted"])
+                    self.assertEqual(calls[-1][0], "keep_awake")
+                    self.assertTrue(calls[-1][1]["persist"])
+                    self.assertEqual(calls[-1][1]["ttl_sec"], 0)
+                    self.assertTrue(store.get()["keep_awake"]["enabled"])
+
+                    # 2. Persistent keep_awake ON -> session_start/finish must NOT turn it off
+                    calls.clear()
+                    st = await mcp_server_mod.session_start(
+                        request="测试持续保活不被会话结束关闭",
+                        platform="ios",
+                        analysis="test",
+                        plan="test",
+                    )
+                    self.assertTrue(st["ok"])
+                    fn = await mcp_server_mod.session_finish(
+                        status="completed",
+                        actual_outcome="ok",
+                        lessons="ok",
+                    )
+                    self.assertTrue(fn["ok"])
+                    self.assertEqual(calls, [])
+
+                    # 3. Persistent keep_awake OFF & auto_on_session=True -> temporary persist=False
+                    store.update({"keep_awake": {"enabled": False, "auto_on_session": True}})
+                    calls.clear()
+                    await mcp_server_mod.session_start(
+                        request="测试临时会话保活",
+                        platform="ios",
+                        analysis="test",
+                        plan="test",
+                    )
+                    await mcp_server_mod.session_finish(
+                        status="completed",
+                        actual_outcome="ok",
+                        lessons="ok",
+                    )
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(calls[0][1]["enabled"])
+                    self.assertFalse(calls[0][1]["persist"])
+                    self.assertFalse(calls[1][1]["enabled"])
+                    self.assertFalse(calls[1][1]["persist"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
