@@ -189,6 +189,8 @@ def _default_swipe(
         x2=x2,
         y2=y2,
         duration_ms=duration_ms,
+        profile="ease_out",
+        brake_ms=140,
         hold_end_ms=hold_end_ms,
     )
 

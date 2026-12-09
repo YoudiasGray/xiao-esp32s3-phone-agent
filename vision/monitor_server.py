@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
 from mcp_server.clipboard_store import (  # noqa: E402
+    DEFAULT_PUSH_SLOT,
     MAX_CLIPBOARD_SLOTS,
     MAX_CLIPBOARD_TEXT_LEN,
     ClipboardStore,
@@ -39,6 +41,7 @@ from vision.screen_capture import (  # noqa: E402
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 TOKEN_COOKIE_NAME = "xiao_monitor_token"
+DEFAULT_CLIPBOARD_PULL_SHORTCUT = "ClipPull"
 
 
 def is_loopback_address(addr: str) -> bool:
@@ -53,6 +56,119 @@ def is_loopback_address(addr: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return ip.ipv4_mapped.is_loopback
     return ip.is_loopback
+
+
+def detect_lan_ipv4(preferred_peer_ip: str = "") -> str:
+    """Detect local LAN IPv4 matching the OS routing table (optionally preferring peer's subnet)."""
+    candidates: list[str] = []
+    peer = (preferred_peer_ip or "").strip()
+    if peer:
+        try:
+            ip_obj = ipaddress.ip_address(peer)
+            if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_loopback:
+                candidates.append(peer)
+        except ValueError:
+            pass
+    for probe in ("192.168.1.1", "10.255.255.255", "8.8.8.8"):
+        if probe not in candidates:
+            candidates.append(probe)
+
+    for probe in candidates:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.2)
+            sock.connect((probe, 80))
+            local_ip = sock.getsockname()[0]
+            if (
+                local_ip
+                and not is_loopback_address(local_ip)
+                and not local_ip.startswith("169.254.")
+            ):
+                return local_ip
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return ""
+
+
+def resolve_monitor_advertise_url(
+    port: int,
+    bind_host: str = "127.0.0.1",
+    explicit_url: str = "",
+    peer_ip: str = "",
+) -> str:
+    """Resolve the PC monitor base URL that iPhone/ESP32 should redirect to."""
+    raw = (explicit_url or "").strip()
+    if not raw:
+        raw = os.environ.get("XIAO_MONITOR_PUBLIC_URL", "").strip()
+    if raw:
+        return raw.rstrip("/")
+    host = (bind_host or "").strip()
+    if host not in ("", "0.0.0.0", "::", "*") and not is_loopback_address(host):
+        return f"http://{host}:{int(port)}"
+    lan_ip = detect_lan_ipv4(preferred_peer_ip=peer_ip)
+    if not lan_ip:
+        return ""
+    return f"http://{lan_ip}:{int(port)}"
+
+
+def report_monitor_url_to_device(
+    monitor_url: str = "",
+    *,
+    port: int = 8765,
+    bind_host: str = "127.0.0.1",
+    persist: bool = True,
+    device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Best-effort report of PC monitor base URL to ESP32 (`set_monitor_url`)."""
+    def _call(cmd: str, **params: Any) -> dict[str, Any]:
+        if device_fn is not None:
+            res = device_fn({"cmd": cmd, **params})
+            return res if isinstance(res, dict) else {"ok": bool(res)}
+        from mcp_server.transport import XiaoTransport
+
+        return XiaoTransport().request(cmd, timeout=4.0, **params)
+
+    peer_ip = ""
+    has_override = bool((monitor_url or "").strip() or os.environ.get("XIAO_MONITOR_PUBLIC_URL", "").strip())
+    host_clean = (bind_host or "").strip()
+    needs_probe = (not has_override) and (host_clean in ("", "0.0.0.0", "::", "*") or is_loopback_address(host_clean))
+    if needs_probe:
+        try:
+            info = _call("get_monitor_url")
+            if isinstance(info, dict) and info.get("ok"):
+                wifi_ip = str(info.get("wifi_ip") or "").strip()
+                ap_ip = str(info.get("ap_ip") or "").strip() if info.get("ap_active") else ""
+                peer_ip = wifi_ip or ap_ip
+        except Exception:
+            peer_ip = ""
+
+    url = resolve_monitor_advertise_url(
+        port=port,
+        bind_host=bind_host,
+        explicit_url=monitor_url,
+        peer_ip=peer_ip,
+    )
+    if not url:
+        return {"ok": False, "error": "lan_ip_unavailable"}
+
+    try:
+        res = _call("set_monitor_url", url=url, persist=bool(persist))
+    except Exception as exc:
+        return {"ok": False, "url": url, "peer_ip": peer_ip, "error": str(exc)}
+
+    return {
+        "ok": bool(res.get("ok")),
+        "url": url,
+        "peer_ip": peer_ip,
+        "device_response": res,
+    }
 
 
 TOKEN_GATE_HTML = """<!DOCTYPE html>
@@ -1247,11 +1363,14 @@ CLIPBOARD_HTML = r"""<!DOCTYPE html>
   .slots { display: grid; gap: 10px; }
   .slot-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: grid; gap: 8px; }
   .slot-card.dirty { border-color: #f59e0b; }
+  .slot-card.active-push { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.28); }
   .slot-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .slot-title { font-weight: 600; font-size: .92rem; color: var(--accent); }
   .slot-meta { font-size: .75rem; color: var(--muted); }
   .slot-btns { display: flex; gap: 6px; flex-wrap: wrap; }
   .slot-btns button { padding: 6px 12px; font-size: .82rem; }
+  button.push-btn { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+  .toolbar input[type="text"] { background: #020617; color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font: inherit; font-size: .84rem; width: 150px; }
   textarea { width: 100%; min-height: 82px; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #020617; color: var(--text); font: inherit; font-size: .9rem; line-height: 1.45; resize: vertical; }
   textarea:focus { outline: none; border-color: var(--accent); }
   @media (max-width: 600px) {
@@ -1272,11 +1391,14 @@ CLIPBOARD_HTML = r"""<!DOCTYPE html>
         <a href="/settings">平台设置</a>
       </nav>
     </div>
-    <span id="clipStatus" class="pill">就绪</span>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span id="activeSlotBadge" class="pill">当前推送槽位：#1</span>
+      <span id="clipStatus" class="pill">就绪</span>
+    </div>
   </div>
 
   <div class="tip">
-    在 PC 浏览器、AI 工具（<code>phone_clipboard_set</code>）或接口写入大段中文/代码/网址到任意槽位后，手机端访问本页直接点击对应槽位绿色 <b>「复制」</b> 按钮即可送入 iPhone 系统剪贴板；也支持只读直取接口 <code>GET /api/slots/1/raw</code>。
+    默认约定：<b>槽位 1 = PC → 手机</b>，<b>槽位 2 = 手机 → PC</b>（均可显式指定 1..10 任意槽位）。不监听系统剪贴板、不自动清空槽位；在本页或通过 <code>phone_clipboard_push</code> 点击 <b>「推送到手机」</b> 时，仅触发快捷指令（如 <code>ClipPull</code>）读取 <code>GET /api/slots/active/raw</code> 写入手机系统剪贴板，不自动粘贴。
   </div>
 
   <div class="toolbar">
@@ -1284,6 +1406,10 @@ CLIPBOARD_HTML = r"""<!DOCTYPE html>
     <button id="autoBtn" class="sec" onclick="toggleAutoRefresh()">自动刷新：开 (3s)</button>
     <button onclick="saveAllSlots()">一键保存全部</button>
     <button class="danger" onclick="clearAllSlots()">一键清空</button>
+    <label style="display:inline-flex;align-items:center;gap:6px;font-size:.82rem;color:var(--muted)">
+      推送指令名
+      <input id="pushShortcutInput" type="text" value="ClipPull" placeholder="ClipPull">
+    </label>
   </div>
 
   <div id="slotList" class="slots"></div>
@@ -1336,9 +1462,11 @@ function buildRows() {
       <div class="slot-head">
         <div>
           <span class="slot-title">槽位 ${i}</span>
+          <span id="badge_${i}" class="pill" style="display:none;margin-left:6px;padding:2px 8px;font-size:.72rem">当前推送</span>
           <span id="meta_${i}" class="slot-meta"> · 0 字</span>
         </div>
         <div class="slot-btns">
+          <button class="push-btn" onclick="pushSlot(${i})">推送到手机</button>
           <button class="ok" onclick="copySlot(${i})">复制</button>
           <button onclick="saveSlot(${i})">保存</button>
           <button class="danger" onclick="clearSlot(${i})">清空</button>
@@ -1363,6 +1491,19 @@ function updateMeta(id, len, updatedAt) {
   el.textContent = ` · ${len} 字${ts}`;
 }
 
+function updateActivePushSlotUI(activeId) {
+  const sid = Number(activeId) || 1;
+  const badge = $('activeSlotBadge');
+  if (badge) badge.textContent = '当前推送槽位：#' + sid;
+  for (let i = 1; i <= MAX_SLOTS; i++) {
+    const card = $('card_' + i);
+    const sb = $('badge_' + i);
+    const isAct = i === sid;
+    if (card) card.classList.toggle('active-push', isAct);
+    if (sb) sb.style.display = isAct ? 'inline-block' : 'none';
+  }
+}
+
 async function loadSlots(force = false) {
   try {
     const r = await fetch('/api/slots');
@@ -1371,6 +1512,7 @@ async function loadSlots(force = false) {
       return;
     }
     const d = await r.json();
+    if (d.active_push_slot) updateActivePushSlotUI(d.active_push_slot);
     const slots = d.slots || [];
     for (const s of slots) {
       const id = s.id;
@@ -1402,6 +1544,38 @@ async function copySlot(id) {
     setClipStatus(`已复制槽位 ${id}（${text.length} 字）`, 'ok');
   } catch (e) {
     setClipStatus('复制失败：' + e.message, 'err');
+  }
+}
+
+async function pushSlot(id) {
+  const ta = $('ta_' + id);
+  const content = ta ? ta.value : '';
+  if (!content) {
+    setClipStatus(`槽位 ${id} 为空，请先输入内容`, 'warn');
+    return;
+  }
+  const shortcutEl = $('pushShortcutInput');
+  const shortcut = (shortcutEl && shortcutEl.value.trim()) || 'ClipPull';
+  try { localStorage.setItem('xiao_push_shortcut', shortcut); } catch (_) {}
+  setClipStatus(`正在推送槽位 ${id} 到手机…`, 'warn');
+  try {
+    const r = await fetch('/api/clipboard/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot: id, content, shortcut }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) {
+      setClipStatus('推送失败：' + (d.message || d.error || r.status), 'err');
+      return;
+    }
+    dirtySet.delete(id);
+    $('card_' + id).classList.remove('dirty');
+    if (d.slot_data) updateMeta(id, (d.slot_data.content || '').length, d.slot_data.updated_at);
+    updateActivePushSlotUI(d.active_push_slot || id);
+    setClipStatus(`已推送槽位 ${id}（${d.length} 字 → ${d.shortcut}）`, 'ok');
+  } catch (e) {
+    setClipStatus('推送网络错误：' + e, 'err');
   }
 }
 
@@ -1479,6 +1653,10 @@ function toggleAutoRefresh() {
 }
 
 buildRows();
+try {
+  const savedShortcut = localStorage.getItem('xiao_push_shortcut');
+  if (savedShortcut && $('pushShortcutInput')) $('pushShortcutInput').value = savedShortcut;
+} catch (_) {}
 loadSlots(true);
 autoTimer = setInterval(() => {
   if (autoRefresh) loadSlots(false);
@@ -1724,13 +1902,18 @@ class _MonitorHidBridge:
         return cli
 
     def execute(self, cmd: str, **params: Any) -> dict[str, Any]:
+        raw_timeout = params.pop("timeout", 6.0)
+        try:
+            req_timeout = float(raw_timeout) if raw_timeout is not None else 6.0
+        except (TypeError, ValueError):
+            req_timeout = 6.0
         mode = os.environ.get("XIAO_TRANSPORT", "serial").strip().lower()
         with self._lock:
             if self._client_factory is None and mode in ("http", "ble"):
                 try:
                     from mcp_server.transport import XiaoTransport
 
-                    return XiaoTransport(mode=mode).request(cmd, timeout=6.0, **params)
+                    return XiaoTransport(mode=mode).request(cmd, timeout=req_timeout, **params)
                 except Exception as exc:
                     return {"ok": False, "error": str(exc), "transport": mode}
 
@@ -1738,7 +1921,7 @@ class _MonitorHidBridge:
             for _attempt in range(2):
                 try:
                     cli = self._ensure_client_locked()
-                    res = cli.request(cmd, timeout=6.0, **params)
+                    res = cli.request(cmd, timeout=req_timeout, **params)
                     self._schedule_idle_close_locked()
                     return res if isinstance(res, dict) else {"ok": bool(res)}
                 except Exception as exc:
@@ -1765,6 +1948,9 @@ class _MonitorState:
         health_provider: Callable[[], dict[str, Any]] | None = None,
         reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         hid_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        bound_port: int = 8765,
+        advertise_url: str = "",
+        anchor_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.live_dir = Path(live_dir) if live_dir is not None else default_live_dir()
@@ -1793,6 +1979,10 @@ class _MonitorState:
         self._hid_bridge = _MonitorHidBridge(idle_close_sec=2.0)
         self.token = (token or "").strip()
         self.bind_host = bind_host
+        self.bound_port = int(bound_port)
+        self.advertise_url = (advertise_url or "").strip()
+        self.anchor_device_fn = anchor_device_fn
+        self._last_anchor_sync: dict[str, Any] | None = None
         self.can_serve_lan = not is_loopback_address(bind_host)
         self._lan_enabled = self.can_serve_lan if lan_enabled is None else bool(lan_enabled)
 
@@ -1870,6 +2060,162 @@ class _MonitorState:
 
     def release_remote_hid(self) -> None:
         self._hid_bridge.release()
+
+    def get_last_anchor_sync(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._last_anchor_sync) if self._last_anchor_sync is not None else None
+
+    def sync_monitor_anchor(self, explicit_url: str = "", persist: bool = True) -> dict[str, Any]:
+        target_url = (explicit_url or self.advertise_url or "").strip()
+        res = report_monitor_url_to_device(
+            monitor_url=target_url,
+            port=self.bound_port,
+            bind_host=self.bind_host,
+            persist=bool(persist),
+            device_fn=self.anchor_device_fn,
+        )
+        with self._lock:
+            self._last_anchor_sync = dict(res)
+        return dict(res)
+
+    def push_clipboard_to_phone(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Save optional content, set active_push_slot, and optionally trigger Spotlight pull (no Cmd+V, no clear)."""
+        raw_slot = body.get("slot", DEFAULT_PUSH_SLOT)
+        if raw_slot is None:
+            raw_slot = DEFAULT_PUSH_SLOT
+        if isinstance(raw_slot, bool):
+            return (400, {"ok": False, "error": "invalid_slot_id"})
+        try:
+            sid = int(raw_slot)
+        except (TypeError, ValueError):
+            return (400, {"ok": False, "error": "invalid_slot_id"})
+        if not (1 <= sid <= MAX_CLIPBOARD_SLOTS):
+            return (400, {"ok": False, "error": "invalid_slot_id"})
+
+        raw_content = body.get("content") if "content" in body else body.get("text")
+        if raw_content is not None:
+            slot_data = self.clipboard_store.set_slot(sid, str(raw_content))
+        else:
+            slot_data = self.clipboard_store.get_slot(sid)
+
+        if not slot_data.get("content"):
+            return (400, {"ok": False, "error": "slot_empty", "slot": sid})
+
+        self.clipboard_store.set_active_push_slot(sid)
+
+        default_shortcut = (
+            os.environ.get("XIAO_CLIPBOARD_PULL_SHORTCUT", DEFAULT_CLIPBOARD_PULL_SHORTCUT).strip()
+            or DEFAULT_CLIPBOARD_PULL_SHORTCUT
+        )
+        shortcut = str(body.get("shortcut") or default_shortcut).strip() or default_shortcut
+        ime_commit = bool(body.get("ime_commit", True))
+        trigger_hid = bool(body.get("trigger_hid", True))
+
+        def _clamp_wait(key: str, fallback: float) -> float:
+            val = body.get(key)
+            if val is None or isinstance(val, bool):
+                return fallback
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return fallback
+            return max(0.0, min(5.0, num))
+
+        spotlight_wait_sec = _clamp_wait("spotlight_wait_sec", 0.45)
+        search_wait_sec = _clamp_wait("search_wait_sec", 0.45)
+        ime_commit_wait_sec = _clamp_wait("ime_commit_wait_sec", 0.18)
+
+        executed: list[dict[str, Any]] = []
+        if trigger_hid:
+            def _send(label: str, cmd: str, **params: Any) -> dict[str, Any]:
+                if self.hid_fn is not None:
+                    res = self.hid_fn({"cmd": cmd, **params})
+                    res_dict = res if isinstance(res, dict) else {"ok": bool(res)}
+                else:
+                    res_dict = self._hid_bridge.execute(cmd, **params)
+                executed.append({"step": label, "cmd": cmd, "ok": bool(res_dict.get("ok"))})
+                return res_dict
+
+            r_spot = _send("open_spotlight", "key_tap", key="SPACE", mods=["CMD"])
+            if not r_spot.get("ok"):
+                return (
+                    200,
+                    {
+                        "ok": False,
+                        "error": r_spot.get("error") or "spotlight_hotkey_failed",
+                        "slot": sid,
+                        "active_push_slot": sid,
+                        "shortcut": shortcut,
+                        "triggered_hid": True,
+                        "steps": executed,
+                    },
+                )
+            if spotlight_wait_sec > 0:
+                time.sleep(spotlight_wait_sec)
+
+            r_type = _send("type_query", "key_text", text=shortcut, timeout=25.0)
+            if not r_type.get("ok"):
+                return (
+                    200,
+                    {
+                        "ok": False,
+                        "error": r_type.get("error") or "spotlight_type_failed",
+                        "slot": sid,
+                        "active_push_slot": sid,
+                        "shortcut": shortcut,
+                        "triggered_hid": True,
+                        "steps": executed,
+                    },
+                )
+            if search_wait_sec > 0:
+                time.sleep(search_wait_sec)
+
+            r_enter1 = _send("enter_primary", "key_tap", key="ENTER")
+            if not r_enter1.get("ok"):
+                return (
+                    200,
+                    {
+                        "ok": False,
+                        "error": r_enter1.get("error") or "spotlight_enter_failed",
+                        "slot": sid,
+                        "active_push_slot": sid,
+                        "shortcut": shortcut,
+                        "triggered_hid": True,
+                        "steps": executed,
+                    },
+                )
+            if ime_commit:
+                if ime_commit_wait_sec > 0:
+                    time.sleep(ime_commit_wait_sec)
+                r_enter2 = _send("enter_ime_commit", "key_tap", key="ENTER")
+                if not r_enter2.get("ok"):
+                    return (
+                        200,
+                        {
+                            "ok": False,
+                            "error": r_enter2.get("error") or "spotlight_ime_commit_failed",
+                            "slot": sid,
+                            "active_push_slot": sid,
+                            "shortcut": shortcut,
+                            "triggered_hid": True,
+                            "steps": executed,
+                        },
+                    )
+
+        return (
+            200,
+            {
+                "ok": True,
+                "slot": sid,
+                "active_push_slot": sid,
+                "length": len(slot_data["content"]),
+                "truncated": bool(slot_data.get("truncated", False)),
+                "shortcut": shortcut,
+                "triggered_hid": trigger_hid,
+                "steps": executed,
+                "slot_data": slot_data,
+            },
+        )
 
 
 def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
@@ -1950,12 +2296,16 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
         @staticmethod
         def _parse_slot_route(path: str) -> tuple[str, int | None, bool]:
-            """Parse /api/slots, /api/slots/<id>, or /api/slots/<id>/raw."""
+            """Parse /api/slots, /api/slots/active[/raw], or /api/slots/<id>[/raw]."""
             if path == "/api/slots":
                 return ("collection", None, False)
             if not path.startswith("/api/slots/"):
                 return ("none", None, False)
             parts = [p for p in path[len("/api/slots/") :].split("/") if p]
+            if len(parts) == 1 and parts[0] == "active":
+                return ("active", None, False)
+            if len(parts) == 2 and parts[0] == "active" and parts[1] == "raw":
+                return ("active", None, True)
             if len(parts) == 1:
                 try:
                     return ("item", int(parts[0]), False)
@@ -2003,6 +2353,9 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 return
             if method == "DELETE":
                 try:
+                    if kind == "active":
+                        self._send_json(400, {"ok": False, "error": "cannot_delete_active_pointer"})
+                        return
                     if kind == "collection":
                         slots = state.clipboard_store.clear_all()
                         self._send_json(200, {"ok": True, "slots": slots, "texts": [s["content"] for s in slots]})
@@ -2013,6 +2366,15 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             try:
+                if kind == "active":
+                    raw_sid = body.get("slot")
+                    if raw_sid is None and "slot_id" in body:
+                        raw_sid = body.get("slot_id")
+                    if isinstance(raw_sid, bool):
+                        raise ValueError("invalid_slot_id")
+                    res_active = state.clipboard_store.set_active_push_slot(raw_sid)
+                    self._send_json(200, {"ok": True, **res_active})
+                    return
                 if kind == "collection":
                     raw_slots = body.get("slots")
                     if not isinstance(raw_slots, list):
@@ -2036,6 +2398,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 "can_serve_lan": state.can_serve_lan,
                 "lan_enabled": state.is_lan_enabled(),
                 "token_configured": bool(state.token),
+                "anchor_sync": state.get_last_anchor_sync(),
             }
 
         def do_GET(self) -> None:  # noqa: N802
@@ -2121,10 +2484,12 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                     return
                 if slot_kind == "collection" and not slot_raw:
                     slots = state.clipboard_store.list_slots()
+                    active_push_slot = state.clipboard_store.get_active_push_slot_id()
                     self._send_json(
                         200,
                         {
                             "ok": True,
+                            "active_push_slot": active_push_slot,
                             "max_slots": MAX_CLIPBOARD_SLOTS,
                             "max_text_length": MAX_CLIPBOARD_TEXT_LEN,
                             "slots": slots,
@@ -2132,6 +2497,18 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                         },
                         extra_headers=cookie_headers,
                     )
+                    return
+                if slot_kind == "active":
+                    active_data = state.clipboard_store.get_active_slot()
+                    if slot_raw:
+                        self._send_bytes(
+                            200,
+                            "text/plain; charset=utf-8",
+                            str(active_data["slot"]["content"]).encode("utf-8"),
+                            extra_headers=cookie_headers,
+                        )
+                        return
+                    self._send_json(200, {"ok": True, **active_data}, extra_headers=cookie_headers)
                     return
                 if slot_kind == "item":
                     try:
@@ -2256,7 +2633,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             path = parsed.path
             slot_kind, _, slot_raw = self._parse_slot_route(path)
-            is_slot_write = slot_kind in ("collection", "item") and not slot_raw
+            is_slot_write = slot_kind in ("collection", "item", "active") and not slot_raw
             if not is_slot_write and path not in (
                 "/api/lan_access",
                 "/api/settings",
@@ -2265,6 +2642,8 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
                 "/api/reconnect_airplay",
                 "/api/remote/hid",
                 "/api/remote/release",
+                "/api/clipboard/push",
+                "/api/monitor_url/sync",
             ):
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
@@ -2280,6 +2659,19 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
 
             if is_slot_write:
                 self._handle_slots_write("POST", path, body)
+                return
+
+            if path == "/api/clipboard/push":
+                code, push_res = state.push_clipboard_to_phone(body)
+                self._send_json(code, push_res)
+                return
+
+            if path == "/api/monitor_url/sync":
+                sync_res = state.sync_monitor_anchor(
+                    explicit_url=str(body.get("url") or "").strip(),
+                    persist=bool(body.get("persist", True)),
+                )
+                self._send_json(200, sync_res)
                 return
 
             if path == "/api/intervention/decision":
@@ -2427,6 +2819,9 @@ def start_monitor_thread(
     health_provider: Callable[[], dict[str, Any]] | None = None,
     reconnect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     hid_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    advertise_url: str = "",
+    auto_report_anchor: bool = False,
+    anchor_device_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Start Live Monitor HTTP server in a daemon thread (loopback bypasses token auth)."""
     resolved_token = (
@@ -2444,10 +2839,20 @@ def start_monitor_thread(
         health_provider=health_provider,
         reconnect_fn=reconnect_fn,
         hid_fn=hid_fn,
+        bound_port=port,
+        advertise_url=advertise_url,
+        anchor_device_fn=anchor_device_fn,
     )
     server = ThreadingHTTPServer((host, port), _make_handler(state))
+    state.bound_port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, name="xiao-monitor", daemon=True)
     thread.start()
+    if auto_report_anchor:
+        threading.Thread(
+            target=state.sync_monitor_anchor,
+            name="xiao-anchor-sync",
+            daemon=True,
+        ).start()
     return server
 
 
@@ -2460,10 +2865,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--token", default=None, help="LAN access token (localhost still bypasses auth; defaults to $XIAO_MONITOR_TOKEN).")
     parser.add_argument("--lan-disabled", action="store_true", help="Start listening on --host with LAN access toggled off until enabled locally.")
+    parser.add_argument("--advertise-url", default="", help="Explicit PC monitor base URL reported to ESP32 anchor (overrides auto-detected LAN IP).")
+    parser.add_argument("--no-report-anchor", action="store_true", help="Do not auto-report monitor URL to ESP32 on startup.")
     parser.add_argument("--live-dir", default=None)
     parser.add_argument("--log-dir", default=None)
     parser.add_argument("--settings-path", default=None)
     args = parser.parse_args(argv)
+
+    has_public_override = bool(
+        (args.advertise_url or "").strip() or os.environ.get("XIAO_MONITOR_PUBLIC_URL", "").strip()
+    )
+    should_report = (not args.no_report_anchor) and (
+        (not is_loopback_address(args.host)) or has_public_override
+    )
 
     srv = start_monitor_thread(
         host=args.host,
@@ -2473,6 +2887,8 @@ def main(argv: list[str] | None = None) -> int:
         token=args.token,
         lan_enabled=False if args.lan_disabled else None,
         settings_path=args.settings_path,
+        advertise_url=args.advertise_url,
+        auto_report_anchor=should_report,
     )
     bound_port = srv.server_address[1]
     print(f"Monitor dashboard listening at http://{args.host}:{bound_port}/", flush=True)

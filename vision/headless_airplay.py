@@ -190,6 +190,9 @@ def run_headless_airplay(
                 if monitor_token is not None
                 else os.environ.get("XIAO_MONITOR_TOKEN", "")
             ).strip()
+            should_report = (not is_loopback_address(monitor_host)) or bool(
+                os.environ.get("XIAO_MONITOR_PUBLIC_URL", "").strip()
+            )
             monitor_srv = start_monitor_thread(
                 host=monitor_host,
                 port=monitor_port,
@@ -197,6 +200,7 @@ def run_headless_airplay(
                 token=resolved_token,
                 lan_enabled=monitor_lan_enabled,
                 health_provider=_snapshot_sup,
+                auto_report_anchor=should_report,
             )
             bound_port = monitor_srv.server_address[1]
             print(

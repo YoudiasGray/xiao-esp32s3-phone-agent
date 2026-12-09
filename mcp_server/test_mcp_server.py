@@ -35,6 +35,7 @@ EXPECTED_TOOLS = {
     "phone_tap",
     "phone_long_press",
     "phone_swipe",
+    "phone_scroll",
     "phone_goto",
     "phone_type_text",
     "phone_key_tap",
@@ -44,6 +45,7 @@ EXPECTED_TOOLS = {
     "phone_keep_awake",
     "phone_clipboard_set",
     "phone_clipboard_get",
+    "phone_clipboard_push",
     "platform_settings_get",
     "platform_settings_update",
     "android_list_apps",
@@ -571,6 +573,114 @@ class PlaybookAndMcpTests(unittest.TestCase):
                     self.assertTrue(meta["ok"])
                     self.assertEqual(meta["enter_count"], 2)
                     self.assertTrue(meta["capture"]["ok"])
+
+        asyncio.run(_run())
+
+    def test_phone_clipboard_push_active_slot_and_no_auto_clear(self) -> None:
+        from mcp_server.clipboard_store import ClipboardStore
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                log_dir = tmp_path / "logs"
+                clip_store = ClipboardStore(clipboard_path=log_dir / "clipboard_slots.json")
+                calls: list[tuple[str, dict]] = []
+
+                async def _fake_arequest(cmd: str, **kwargs):
+                    calls.append((cmd, kwargs))
+                    return {"ok": True, "cmd": cmd}
+
+                async def _noop_sleep(_sec: float) -> None:
+                    return None
+
+                with (
+                    mock.patch.object(mcp_server_mod, "audit", AuditLogger(log_dir=log_dir)),
+                    mock.patch.object(mcp_server_mod, "clipboard_store", clip_store),
+                    mock.patch.object(mcp_server_mod.transport, "arequest", side_effect=_fake_arequest),
+                    mock.patch.object(mcp_server_mod.asyncio, "sleep", side_effect=_noop_sleep),
+                ):
+                    # 1. Push Chinese text to default slot 1 -> writes slot 1, sets active=1, triggers ClipPull, no Cmd+V, no clear
+                    res1 = await mcp_server_mod.phone_clipboard_push(
+                        content="大段中文主动推送测试",
+                    )
+                    self.assertTrue(res1["ok"])
+                    self.assertEqual(res1["slot"], 1)
+                    self.assertEqual(res1["active_push_slot"], 1)
+                    self.assertEqual(
+                        calls,
+                        [
+                            ("key_tap", {"key": "SPACE", "mods": ["CMD"]}),
+                            ("key_text", {"text": "ClipPull", "timeout": 25.0}),
+                            ("key_tap", {"key": "ENTER"}),
+                            ("key_tap", {"key": "ENTER"}),
+                        ],
+                    )
+                    self.assertEqual(clip_store.get_slot(1)["content"], "大段中文主动推送测试")
+
+                    # 2. Push pre-existing slot 3 -> switches active=3, preserves slot 3
+                    await mcp_server_mod.phone_clipboard_set("槽位3复用内容", slot=3)
+                    calls.clear()
+                    res3 = await mcp_server_mod.phone_clipboard_push(content=None, slot=3)
+                    self.assertTrue(res3["ok"])
+                    self.assertEqual(res3["slot"], 3)
+                    self.assertEqual(res3["active_push_slot"], 3)
+                    self.assertEqual(clip_store.get_slot(3)["content"], "槽位3复用内容")
+                    self.assertEqual(len(calls), 4)
+
+                    # 3. Empty slot 4 -> returns slot_empty without calling transport
+                    calls.clear()
+                    res_empty = await mcp_server_mod.phone_clipboard_push(content=None, slot=4)
+                    self.assertFalse(res_empty["ok"])
+                    self.assertEqual(res_empty["error"], "slot_empty")
+                    self.assertEqual(calls, [])
+
+                    # 4. phone_clipboard_get(0) returns active_push_slot
+                    res_all = await mcp_server_mod.phone_clipboard_get(0)
+                    self.assertTrue(res_all["ok"])
+                    self.assertEqual(res_all["active_push_slot"], 3)
+
+        asyncio.run(_run())
+
+    def test_phone_scroll_tool_precise_and_fast_modes(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                log_dir = Path(tmpdir)
+                calls: list[tuple[str, dict]] = []
+
+                def _fake_request(cmd: str, **kwargs):
+                    calls.append((cmd, kwargs))
+                    return {"ok": True, "cmd": cmd, **kwargs}
+
+                with (
+                    mock.patch.object(mcp_server_mod, "audit", AuditLogger(log_dir=log_dir)),
+                    mock.patch.object(mcp_server_mod.transport, "request", side_effect=_fake_request),
+                ):
+                    res_p = await mcp_server_mod.phone_scroll(mode="precise", dy=0.22)
+                    self.assertTrue(res_p["ok"])
+                    self.assertEqual(res_p["mode"], "precise")
+                    self.assertEqual(res_p["stroke_count"], 1)
+                    self.assertEqual(calls[-1][0], "swipe")
+                    self.assertEqual(calls[-1][1]["profile"], "ease_out")
+                    self.assertEqual(calls[-1][1]["brake_ms"], 140)
+
+                    calls.clear()
+                    res_f = await mcp_server_mod.phone_scroll(
+                        mode="fast",
+                        direction="up",
+                        intensity="hard",
+                        count=2,
+                        settle_sec=0.0,
+                    )
+                    self.assertTrue(res_f["ok"])
+                    self.assertEqual(res_f["mode"], "fast")
+                    self.assertEqual(res_f["count"], 2)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0][1]["profile"], "fling")
+                    self.assertEqual(calls[0][1]["brake_ms"], 0)
+                    self.assertLess(calls[0][1]["y1"], calls[0][1]["y2"])
+
+                    res_bad = await mcp_server_mod.phone_scroll(mode="invalid")
+                    self.assertFalse(res_bad["ok"])
 
         asyncio.run(_run())
 
