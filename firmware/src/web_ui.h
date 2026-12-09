@@ -123,14 +123,14 @@ static const char WEB_UI_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   <div class="card">
     <h2>5. 防锁屏保活 (Keep-Awake) &amp; HID 默认参数</h2>
-    <div style="font-size:.8rem;color:var(--muted);margin-bottom:6px">开机默认关闭保活以确保安全；开启后仅在 BLE 已加密连接且无按键按下时周期性微幅唤醒指针。</div>
+    <div style="font-size:.8rem;color:var(--muted);margin-bottom:6px">配置保存在芯片 NVS（断电重启及刷写固件后仍保留）；TTL=0 为永久保活，开启后仅在 BLE 已加密连接且无按键按下时周期性微幅唤醒指针。</div>
     <div class="grid2" id="kaSummary"></div>
     <div class="row">
       <label style="font-size:.82rem;color:var(--muted)">间隔(s) <input id="kaInterval" type="number" min="5" max="300" value="18" style="width:90px;flex:none"></label>
-      <label style="font-size:.82rem;color:var(--muted)">TTL(s,0不限) <input id="kaTtl" type="number" min="0" max="86400" value="600" style="width:100px;flex:none"></label>
+      <label style="font-size:.82rem;color:var(--muted)">TTL(s,0永久) <input id="kaTtl" type="number" min="0" max="86400" value="0" style="width:100px;flex:none"></label>
       <label style="font-size:.82rem;color:var(--muted)">抖动(raw) <input id="kaJitter" type="number" min="1" max="256" value="48" style="width:90px;flex:none"></label>
-      <button class="ok" onclick="saveKeepAwake(true, false)">开启保活</button>
-      <button class="danger" onclick="saveKeepAwake(false, false)">关闭保活</button>
+      <button class="ok" onclick="saveKeepAwake(true, true)">开启保活</button>
+      <button class="danger" onclick="saveKeepAwake(false, true)">关闭保活</button>
       <button class="sec" onclick="saveKeepAwake(null, true)">保存默认(NVS)</button>
     </div>
     <div class="row" style="margin-top:10px">

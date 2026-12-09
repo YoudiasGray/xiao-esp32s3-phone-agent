@@ -84,10 +84,10 @@ static uint16_t cfgTapPreDelayMs = 80;
 static uint16_t cfgTapHoldMs = 55;
 static uint16_t cfgSwipeHoldEndMs = 120;
 
-// Keep-Awake state (always boots disabled for safety)
+// Keep-Awake state (persisted in NVS xiao_cfg; ttl_sec=0 means permanent)
 static bool keepAwakeEnabled = false;
 static uint16_t keepAwakeIntervalSec = 18;
-static uint32_t keepAwakeTtlSec = 600;
+static uint32_t keepAwakeTtlSec = 0;
 static uint16_t keepAwakeJitter = 48;
 static uint32_t keepAwakeStartMs = 0;
 static uint32_t keepAwakePulseCount = 0;
@@ -224,10 +224,11 @@ static void loadConfig() {
     cfgWifiPass = prefs.getString("wifi_pass", "");
     cfgApiToken = prefs.getString("api_token", "");
     cfgMonitorUrl = prefs.getString("mon_url", "");
-    keepAwakeEnabled = false;
+    keepAwakeEnabled = prefs.getBool("ka_en", false);
     keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 18), 5, 300));
-    keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 600), 0, 86400));
+    keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 0), 0, 86400));
     keepAwakeJitter = static_cast<uint16_t>(constrain(prefs.getUShort("ka_jit", 48), 1, 256));
+    keepAwakeStartMs = keepAwakeEnabled ? millis() : 0;
     cfgTapWakeNudge = prefs.getBool("hid_nudge", true);
     cfgTapPreDelayMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_pre", 80), 10, 500));
     cfgTapHoldMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_hold", 55), 15, 500));
@@ -262,9 +263,18 @@ static bool sanitizeMonitorUrl(const String& raw, String& outClean) {
 
 static void saveKeepAwakePrefs() {
     prefs.begin("xiao_cfg", false);
-    prefs.putUShort("ka_int", keepAwakeIntervalSec);
-    prefs.putUInt("ka_ttl", keepAwakeTtlSec);
-    prefs.putUShort("ka_jit", keepAwakeJitter);
+    if (!prefs.isKey("ka_en") || prefs.getBool("ka_en", false) != keepAwakeEnabled) {
+        prefs.putBool("ka_en", keepAwakeEnabled);
+    }
+    if (!prefs.isKey("ka_int") || prefs.getUShort("ka_int", 18) != keepAwakeIntervalSec) {
+        prefs.putUShort("ka_int", keepAwakeIntervalSec);
+    }
+    if (!prefs.isKey("ka_ttl") || prefs.getUInt("ka_ttl", 0) != keepAwakeTtlSec) {
+        prefs.putUInt("ka_ttl", keepAwakeTtlSec);
+    }
+    if (!prefs.isKey("ka_jit") || prefs.getUShort("ka_jit", 48) != keepAwakeJitter) {
+        prefs.putUShort("ka_jit", keepAwakeJitter);
+    }
     prefs.end();
 }
 
@@ -1322,17 +1332,21 @@ static String processCommandDoc(const JsonDocument& req) {
         resp["ap_active"] = apActive;
         resp["ap_ip"] = apActive ? WiFi.softAPIP().toString() : "";
     } else if (strcmp(cmd, "keep_awake") == 0) {
+        bool mutated = false;
         if (req["interval_sec"].is<int>() || req["interval_sec"].is<long>()) {
             keepAwakeIntervalSec = static_cast<uint16_t>(
                 constrain(req["interval_sec"].as<int32_t>(), 5, 300));
+            mutated = true;
         }
         if (req["ttl_sec"].is<int>() || req["ttl_sec"].is<long>()) {
             keepAwakeTtlSec = static_cast<uint32_t>(
                 constrain(req["ttl_sec"].as<int32_t>(), 0, 86400));
+            mutated = true;
         }
         if (req["jitter"].is<int>() || req["jitter"].is<long>()) {
             keepAwakeJitter = static_cast<uint16_t>(
                 constrain(req["jitter"].as<int32_t>(), 1, 256));
+            mutated = true;
         }
         if (req["enabled"].is<bool>()) {
             bool en = req["enabled"].as<bool>();
@@ -1343,8 +1357,9 @@ static String processCommandDoc(const JsonDocument& req) {
             } else {
                 keepAwakeStartMs = 0;
             }
+            mutated = true;
         }
-        bool persist = req["persist"] | false;
+        bool persist = req["persist"].is<bool>() ? req["persist"].as<bool>() : mutated;
         if (persist) {
             saveKeepAwakePrefs();
         }

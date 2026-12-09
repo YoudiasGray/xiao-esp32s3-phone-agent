@@ -421,6 +421,7 @@ class ScreenCaptureTests(unittest.TestCase):
             self.assertFalse(defaults["keep_awake"]["enabled"])
             self.assertTrue(defaults["keep_awake"]["auto_on_session"])
             self.assertEqual(defaults["keep_awake"]["interval_sec"], 18)
+            self.assertEqual(defaults["keep_awake"]["ttl_sec"], 0)
             self.assertEqual(defaults["hid"]["swipe_hold_end_ms"], 120)
             self.assertEqual(defaults["scroll_capture"]["max_pages"], 30)
             self.assertEqual(defaults["monitor"]["refresh_ms"], 700)
@@ -606,6 +607,143 @@ class ScreenCaptureTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 self.assertEqual(json.loads(raw)["settings"]["keep_awake"]["interval_sec"], 18)
+                self.assertEqual(json.loads(raw)["settings"]["keep_awake"]["ttl_sec"], 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_monitor_device_sync_pull_push_and_offline_status(self) -> None:
+        def _req(port: int, method: str, path: str, headers=None, body: bytes | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        chip_state = {
+            "ok": True,
+            "ble_connected": True,
+            "keep_awake_enabled": True,
+            "keep_awake_interval_sec": 22,
+            "keep_awake_ttl_sec": 0,
+            "keep_awake_jitter": 64,
+            "keep_awake_pulses": 12,
+            "keep_awake_remaining_sec": 0,
+            "hid_tap_wake_nudge": False,
+            "hid_tap_pre_delay_ms": 95,
+            "hid_tap_hold_ms": 60,
+            "hid_swipe_hold_end_ms": 150,
+        }
+        apply_calls: list[dict] = []
+        fail_apply = False
+
+        def _fake_read() -> dict:
+            return dict(chip_state)
+
+        def _fake_apply(payload: dict) -> dict:
+            apply_calls.append(payload)
+            if fail_apply:
+                return {"ok": False, "error": "serial_disconnected"}
+            ka = payload["settings"]["keep_awake"]
+            clamped_int = max(5, min(300, int(ka["interval_sec"])))
+            chip_state["keep_awake_enabled"] = bool(ka["enabled"])
+            chip_state["keep_awake_interval_sec"] = clamped_int
+            chip_state["keep_awake_ttl_sec"] = int(ka["ttl_sec"])
+            chip_state["keep_awake_jitter"] = int(ka["jitter"])
+            return {
+                "ok": True,
+                "keep_awake": {
+                    "ok": True,
+                    "persisted": bool(payload.get("persist")),
+                    "keep_awake_enabled": chip_state["keep_awake_enabled"],
+                    "keep_awake_interval_sec": chip_state["keep_awake_interval_sec"],
+                    "keep_awake_ttl_sec": chip_state["keep_awake_ttl_sec"],
+                    "keep_awake_jitter": chip_state["keep_awake_jitter"],
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg_path = tmp / "platform_settings.json"
+            PlatformSettingsStore(settings_path=cfg_path).update(
+                {
+                    "keep_awake": {"enabled": False, "auto_on_session": False, "ttl_sec": 120},
+                    "recovery": {"airplay_target_name": "Custom-AirPlay"},
+                }
+            )
+            srv = start_monitor_thread(
+                host="127.0.0.1",
+                port=0,
+                live_dir=tmp / "live",
+                log_dir=tmp / "logs",
+                settings_path=cfg_path,
+                apply_device_fn=_fake_apply,
+                read_device_fn=_fake_read,
+                auto_sync_device=True,
+            )
+            port = srv.server_address[1]
+            try:
+                # 1. Wait briefly for startup auto_sync_device thread to pull NVS state
+                deadline = time.time() + 2.0
+                s_data = {}
+                while time.time() < deadline:
+                    st, _, raw = _req(port, "GET", "/api/settings")
+                    self.assertEqual(st, 200)
+                    s_data = json.loads(raw)
+                    if (s_data.get("device_sync") or {}).get("ok"):
+                        break
+                    time.sleep(0.05)
+
+                self.assertTrue(s_data["device_sync"]["ok"])
+                self.assertTrue(s_data["device_sync"]["in_sync"])
+                self.assertTrue(s_data["settings"]["keep_awake"]["enabled"])
+                self.assertEqual(s_data["settings"]["keep_awake"]["interval_sec"], 22)
+                self.assertEqual(s_data["settings"]["keep_awake"]["ttl_sec"], 0)
+                self.assertFalse(s_data["settings"]["hid"]["tap_wake_nudge"])
+                # PC-only fields preserved
+                self.assertFalse(s_data["settings"]["keep_awake"]["auto_on_session"])
+                self.assertEqual(
+                    s_data["settings"]["recovery"]["airplay_target_name"], "Custom-AirPlay"
+                )
+
+                # 2. Chip changes externally -> GET /api/settings?refresh_device=1 pulls update
+                chip_state["keep_awake_interval_sec"] = 30
+                st, _, raw = _req(port, "GET", "/api/settings?refresh_device=1")
+                self.assertEqual(st, 200)
+                refreshed = json.loads(raw)
+                self.assertEqual(refreshed["settings"]["keep_awake"]["interval_sec"], 30)
+                self.assertTrue(refreshed["monitor"]["device_sync"]["in_sync"])
+
+                # 3. POST /api/keep_awake defaults persist=True and reconciles chip response
+                st, _, raw = _req(
+                    port,
+                    "POST",
+                    "/api/keep_awake",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enabled": True, "interval_sec": 15}).encode("utf-8"),
+                )
+                self.assertEqual(st, 200)
+                ka_resp = json.loads(raw)
+                self.assertTrue(apply_calls[-1]["persist"])
+                self.assertTrue(ka_resp["device_sync"]["ok"])
+                self.assertTrue(ka_resp["monitor"]["device_sync"]["in_sync"])
+                self.assertEqual(ka_resp["keep_awake"]["interval_sec"], 15)
+
+                # 4. Offline chip write marks device_sync.in_sync = False
+                fail_apply = True
+                st, _, raw = _req(
+                    port,
+                    "POST",
+                    "/api/keep_awake",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enabled": False}).encode("utf-8"),
+                )
+                self.assertEqual(st, 200)
+                off_resp = json.loads(raw)
+                self.assertFalse(off_resp["device_sync"]["ok"])
+                self.assertFalse(off_resp["monitor"]["device_sync"]["in_sync"])
             finally:
                 srv.shutdown()
                 srv.server_close()
