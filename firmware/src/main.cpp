@@ -78,6 +78,7 @@ static String cfgSlotNames[MAX_BLE_SLOTS + 1];
 static String cfgWifiSsid = "";
 static String cfgWifiPass = "";
 static String cfgApiToken = "";
+static String cfgMonitorUrl = "";
 static bool cfgTapWakeNudge = true;
 static uint16_t cfgTapPreDelayMs = 80;
 static uint16_t cfgTapHoldMs = 55;
@@ -222,6 +223,7 @@ static void loadConfig() {
     cfgWifiSsid = prefs.getString("wifi_ssid", "");
     cfgWifiPass = prefs.getString("wifi_pass", "");
     cfgApiToken = prefs.getString("api_token", "");
+    cfgMonitorUrl = prefs.getString("mon_url", "");
     keepAwakeEnabled = false;
     keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 18), 5, 300));
     keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 600), 0, 86400));
@@ -231,6 +233,31 @@ static void loadConfig() {
     cfgTapHoldMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_hold", 55), 15, 500));
     cfgSwipeHoldEndMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_swend", 120), 0, 1000));
     prefs.end();
+}
+
+static bool sanitizeMonitorUrl(const String& raw, String& outClean) {
+    String s = raw;
+    s.trim();
+    if (s.length() == 0) {
+        outClean = "";
+        return true;
+    }
+    if (s.length() > 192) return false;
+    for (size_t i = 0; i < s.length(); ++i) {
+        char c = s.charAt(i);
+        if (c == '\r' || c == '\n' || c == ' ' || c == '\t') {
+            return false;
+        }
+    }
+    if (!s.startsWith("http://") && !s.startsWith("https://")) {
+        return false;
+    }
+    while (s.endsWith("/")) {
+        s.remove(s.length() - 1);
+    }
+    if (s.length() <= 8) return false;
+    outClean = s;
+    return true;
 }
 
 static void saveKeepAwakePrefs() {
@@ -434,14 +461,73 @@ static void moveMouseChunked(uint8_t buttons, int32_t dx, int32_t dy, int32_t wh
     }
 }
 
-static void glideAbsPointer(uint8_t buttons, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t durationMs) {
-    int steps = constrain(durationMs / 10, 8, 120);
-    int stepDelay = max<int>(durationMs / steps, 6);
+static void glideAbsPointerProfiled(
+    uint8_t buttons,
+    int32_t x1,
+    int32_t y1,
+    int32_t x2,
+    int32_t y2,
+    int32_t durationMs,
+    const char* profile
+) {
+    int steps;
+    int stepDelay;
+    const bool isEaseOut = (profile && strcmp(profile, "ease_out") == 0);
+    const bool isFling = (profile && strcmp(profile, "fling") == 0);
+    if (isEaseOut) {
+        steps = constrain(durationMs / 16, 6, 120);
+        stepDelay = max<int>(durationMs / steps, 14);
+    } else if (isFling) {
+        steps = constrain(durationMs / 12, 5, 80);
+        stepDelay = max<int>(durationMs / steps, 10);
+    } else {
+        steps = constrain(durationMs / 10, 8, 120);
+        stepDelay = max<int>(durationMs / steps, 6);
+    }
     for (int s = 1; s <= steps; ++s) {
-        int32_t cx = x1 + ((x2 - x1) * s) / steps;
-        int32_t cy = y1 + ((y2 - y1) * s) / steps;
+        double u = static_cast<double>(s) / static_cast<double>(steps);
+        double t;
+        if (isEaseOut) {
+            double inv = 1.0 - u;
+            t = 1.0 - inv * inv * inv;
+        } else if (isFling) {
+            t = u * u;
+        } else {
+            t = u;
+        }
+        int32_t cx = x1 + static_cast<int32_t>(lround(static_cast<double>(x2 - x1) * t));
+        int32_t cy = y1 + static_cast<int32_t>(lround(static_cast<double>(y2 - y1) * t));
         sendAbsMouseReport(buttons, cx, cy, 0);
         delay(stepDelay);
+    }
+}
+
+static void glideAbsPointer(uint8_t buttons, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t durationMs) {
+    glideAbsPointerProfiled(buttons, x1, y1, x2, y2, durationMs, "linear");
+}
+
+static void activeBrakeAbsPointer(
+    uint8_t heldButtons,
+    int32_t ax1,
+    int32_t ay1,
+    int32_t ax2,
+    int32_t ay2,
+    int32_t brakeMs
+) {
+    if (brakeMs <= 0) return;
+    int32_t toggleX = 0;
+    int32_t toggleY = 0;
+    if (abs(ay2 - ay1) >= abs(ax2 - ax1)) {
+        toggleY = (ay2 > 0) ? -1 : 1;
+    } else {
+        toggleX = (ax2 > 0) ? -1 : 1;
+    }
+    const int brakeStepMs = 28;
+    int ticks = constrain(brakeMs / brakeStepMs, 2, 18);
+    for (int b = 0; b < ticks; ++b) {
+        delay(brakeStepMs);
+        bool nudge = (b % 2 == 0) && (b < ticks - 1);
+        sendAbsMouseReport(heldButtons, nudge ? (ax2 + toggleX) : ax2, nudge ? (ay2 + toggleY) : ay2, 0);
     }
 }
 
@@ -730,6 +816,7 @@ static void populateFullStatus(JsonDocument& resp) {
     resp["led_on"] = ledState;
     resp["out_mode"] = "ble";
     resp["token_required"] = cfgApiToken.length() > 0;
+    resp["monitor_url"] = cfgMonitorUrl;
     populateWifiStatus(resp);
     populateBleStatus(resp);
     populateSlots(resp);
@@ -868,17 +955,31 @@ static bool executeHidSingleImpl(JsonVariantConst req, JsonObject resp) {
         int32_t ax2 = normToAbs(x2);
         int32_t ay2 = normToAbs(y2);
         uint8_t btn = parseMouseButton(req["button"] | "left");
-        int32_t durationMs = constrain(static_cast<int32_t>(req["duration_ms"] | 350), 80, 3000);
-        int32_t holdEndMs = constrain(
-            static_cast<int32_t>(req["hold_end_ms"] | static_cast<int32_t>(cfgSwipeHoldEndMs)),
-            0,
-            1000);
+        const char* rawProfile = req["profile"] | "linear";
+        const char* profile = "linear";
+        if (strcasecmp(rawProfile, "ease_out") == 0 || strcasecmp(rawProfile, "precise") == 0) {
+            profile = "ease_out";
+        } else if (strcasecmp(rawProfile, "fling") == 0) {
+            profile = "fling";
+        }
+        int32_t durationMs = constrain(static_cast<int32_t>(req["duration_ms"] | 350), 60, 3000);
+        int32_t defaultBrakeMs = (strcmp(profile, "ease_out") == 0) ? 140 : 0;
+        int32_t brakeMs = req["brake_ms"].isNull()
+            ? defaultBrakeMs
+            : constrain(req["brake_ms"].as<int32_t>(), 0, 500);
+        int32_t defaultHoldEndMs = (strcmp(profile, "ease_out") == 0)
+            ? 60
+            : ((strcmp(profile, "fling") == 0) ? 0 : static_cast<int32_t>(cfgSwipeHoldEndMs));
+        int32_t holdEndMs = req["hold_end_ms"].isNull()
+            ? defaultHoldEndMs
+            : constrain(req["hold_end_ms"].as<int32_t>(), 0, 1000);
         uint8_t held = currentMouseButtons | btn;
         sendAbsMouseReport(currentMouseButtons, ax1, ay1, 0);
         delay(30);
         sendAbsMouseReport(held, ax1, ay1, 0);
         delay(35);
-        glideAbsPointer(held, ax1, ay1, ax2, ay2, durationMs);
+        glideAbsPointerProfiled(held, ax1, ay1, ax2, ay2, durationMs, profile);
+        if (brakeMs > 0) activeBrakeAbsPointer(held, ax1, ay1, ax2, ay2, brakeMs);
         if (holdEndMs > 0) delay(holdEndMs);
         sendAbsMouseReport(currentMouseButtons, ax2, ay2, 0);
         resp["ok"] = true;
@@ -886,7 +987,9 @@ static bool executeHidSingleImpl(JsonVariantConst req, JsonObject resp) {
         resp["y1"] = y1;
         resp["x2"] = x2;
         resp["y2"] = y2;
+        resp["profile"] = profile;
         resp["duration_ms"] = durationMs;
+        resp["brake_ms"] = brakeMs;
         resp["hold_end_ms"] = holdEndMs;
         return true;
     }
@@ -1193,6 +1296,31 @@ static String processCommandDoc(const JsonDocument& req) {
         saveStringPref("api_token", cfgApiToken);
         resp["ok"] = true;
         resp["token_required"] = cfgApiToken.length() > 0;
+    } else if (strcmp(cmd, "set_monitor_url") == 0) {
+        String rawUrl = req["url"] | "";
+        String cleanUrl;
+        if (!sanitizeMonitorUrl(rawUrl, cleanUrl)) {
+            resp["ok"] = false;
+            resp["error"] = "invalid_monitor_url";
+        } else {
+            cfgMonitorUrl = cleanUrl;
+            bool persist = req["persist"].is<bool>() ? req["persist"].as<bool>() : true;
+            if (persist) {
+                saveStringPref("mon_url", cfgMonitorUrl);
+            }
+            resp["ok"] = true;
+            resp["monitor_url"] = cfgMonitorUrl;
+            resp["persisted"] = persist;
+        }
+    } else if (strcmp(cmd, "get_monitor_url") == 0) {
+        bool wifiUp = (WiFi.status() == WL_CONNECTED);
+        resp["ok"] = true;
+        resp["monitor_url"] = cfgMonitorUrl;
+        resp["mdns"] = MDNS_HOST;
+        resp["wifi_connected"] = wifiUp;
+        resp["wifi_ip"] = wifiUp ? WiFi.localIP().toString() : "";
+        resp["ap_active"] = apActive;
+        resp["ap_ip"] = apActive ? WiFi.softAPIP().toString() : "";
     } else if (strcmp(cmd, "keep_awake") == 0) {
         if (req["interval_sec"].is<int>() || req["interval_sec"].is<long>()) {
             keepAwakeIntervalSec = static_cast<uint16_t>(
@@ -1340,6 +1468,21 @@ static void sendHttpJson(int code, const String& jsonStr) {
     httpServer.send(code, "application/json", jsonStr);
 }
 
+static void sendMonitorRedirect(const String& suffix, int statusCode = 302) {
+    sendCorsHeaders();
+    if (cfgMonitorUrl.length() == 0) {
+        httpServer.send(503, "application/json", "{\"ok\":false,\"error\":\"monitor_url_not_configured\"}");
+        return;
+    }
+    String target = cfgMonitorUrl + suffix;
+    if (httpServer.hasArg("token") && httpServer.arg("token").length() > 0) {
+        target += (target.indexOf('?') >= 0 ? "&token=" : "?token=") + httpServer.arg("token");
+    }
+    httpServer.sendHeader("Location", target);
+    httpServer.sendHeader("Cache-Control", "no-store");
+    httpServer.send(statusCode, "text/plain", "");
+}
+
 static void handleHttpCmdWithFixedOp(const char* fixedCmd) {
     if (!checkHttpAuth()) return;
     JsonDocument doc;
@@ -1390,6 +1533,31 @@ static void initHttpServer() {
     httpServer.on("/api/hid/batch", HTTP_POST, []() { handleHttpCmdWithFixedOp("hid_batch"); });
     httpServer.on("/api/keep_awake", HTTP_POST, []() { handleHttpCmdWithFixedOp("keep_awake"); });
     httpServer.on("/api/hid/config", HTTP_POST, []() { handleHttpCmdWithFixedOp("hid_config_set"); });
+    httpServer.on("/api/monitor_url", HTTP_GET, []() {
+        if (!checkHttpAuth()) return;
+        JsonDocument doc;
+        doc["cmd"] = "get_monitor_url";
+        sendHttpJson(200, processCommandDoc(doc));
+    });
+    httpServer.on("/api/monitor_url/raw", HTTP_GET, []() {
+        if (!checkHttpAuth()) return;
+        sendCorsHeaders();
+        if (cfgMonitorUrl.length() == 0) {
+            httpServer.send(503, "text/plain; charset=utf-8", "");
+            return;
+        }
+        httpServer.send(200, "text/plain; charset=utf-8", cfgMonitorUrl);
+    });
+    httpServer.on("/api/monitor_url", HTTP_POST, []() { handleHttpCmdWithFixedOp("set_monitor_url"); });
+    httpServer.on("/clip/active", HTTP_GET, []() {
+        sendMonitorRedirect("/api/slots/active/raw", 302);
+    });
+    httpServer.on("/clip/board", HTTP_GET, []() {
+        sendMonitorRedirect("/clipboard", 302);
+    });
+    httpServer.on("/clip/push", HTTP_POST, []() {
+        sendMonitorRedirect("/api/slots/2", 307);
+    });
     httpServer.on("/api/cmd", HTTP_POST, []() {
         if (!checkHttpAuth()) return;
         if (!httpServer.hasArg("plain")) {
@@ -1403,6 +1571,28 @@ static void initHttpServer() {
             sendCorsHeaders();
             httpServer.send(204);
             return;
+        }
+        if (httpServer.method() == HTTP_GET) {
+            String uri = httpServer.uri();
+            if (uri.startsWith("/clip/")) {
+                String rest = uri.substring(6);
+                if (rest.length() > 0 && rest.length() <= 2) {
+                    bool allDigits = true;
+                    for (size_t i = 0; i < rest.length(); ++i) {
+                        if (!isDigit(rest.charAt(i))) {
+                            allDigits = false;
+                            break;
+                        }
+                    }
+                    if (allDigits) {
+                        int slotId = rest.toInt();
+                        if (slotId >= 1 && slotId <= 10) {
+                            sendMonitorRedirect(String("/api/slots/") + String(slotId) + "/raw", 302);
+                            return;
+                        }
+                    }
+                }
+            }
         }
         sendHttpJson(404, "{\"ok\":false,\"error\":\"not_found\"}");
     });

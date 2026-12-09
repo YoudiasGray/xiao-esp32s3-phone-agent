@@ -30,9 +30,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from host.scroll_controller import DEFAULT_TOUCH_SLOP, ScrollController  # noqa: E402
 from mcp_server import android_tools  # noqa: E402
 from mcp_server.audit_logger import AuditLogger  # noqa: E402
-from mcp_server.clipboard_store import ClipboardStore  # noqa: E402
+from mcp_server.clipboard_store import DEFAULT_PUSH_SLOT, ClipboardStore  # noqa: E402
 from mcp_server.playbook_store import PlaybookStore  # noqa: E402
 from mcp_server.settings_store import PlatformSettingsStore  # noqa: E402
 from mcp_server.transport import XiaoTransport  # noqa: E402
@@ -458,8 +459,10 @@ async def phone_swipe(
     duration_ms: int = 350,
     button: str = "left",
     hold_end_ms: int | None = None,
+    profile: str | None = None,
+    brake_ms: int | None = None,
 ) -> dict[str, Any]:
-    """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)；末尾停留 hold_end_ms 抑制 iOS 惯性过冲。"""
+    """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)；支持 profile ('linear'|'ease_out'|'fling')、brake_ms 与 hold_end_ms。"""
     t0 = time.perf_counter()
     hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
     eff_hold_end = (
@@ -474,6 +477,10 @@ async def phone_swipe(
         "button": button,
         "hold_end_ms": eff_hold_end,
     }
+    if profile is not None:
+        req_kwargs["profile"] = profile
+    if brake_ms is not None:
+        req_kwargs["brake_ms"] = int(brake_ms)
     res = await transport.arequest("swipe", **req_kwargs)
     await asyncio.to_thread(
         _record,
@@ -482,6 +489,60 @@ async def phone_swipe(
         res,
         t0,
     )
+    return res
+
+
+@mcp.tool()
+async def phone_scroll(
+    mode: str = "precise",
+    dy: float = 0.30,
+    direction: str = "down",
+    intensity: str = "medium",
+    count: int = 1,
+    x: float = 0.5,
+    slop: float = DEFAULT_TOUCH_SLOP,
+    brake_ms: int = 140,
+    hold_end_ms: int = 60,
+    settle_sec: float = 0.65,
+) -> dict[str, Any]:
+    """双模式列表滚动：mode='precise' 执行零惯性定距滚动（dy>0 向下，dy<0 向上），mode='fast' 执行弹道惯性快滑。"""
+    t0 = time.perf_counter()
+    req_args: dict[str, Any] = {
+        "mode": mode,
+        "dy": dy,
+        "direction": direction,
+        "intensity": intensity,
+        "count": count,
+        "x": x,
+        "slop": slop,
+        "brake_ms": brake_ms,
+        "hold_end_ms": hold_end_ms,
+        "settle_sec": settle_sec,
+    }
+    mode_norm = (mode or "precise").strip().lower()
+
+    def _run_scroll() -> dict[str, Any]:
+        ctrl = ScrollController(transport.request)
+        if mode_norm == "fast":
+            return ctrl.fast_scroll(
+                direction=direction,
+                intensity=intensity,
+                count=count,
+                x=x,
+                settle_sec=settle_sec,
+            )
+        if mode_norm == "precise":
+            return ctrl.precise_scroll(
+                dy=dy,
+                x=x,
+                slop=slop,
+                brake_ms=brake_ms,
+                hold_end_ms=hold_end_ms,
+            )
+        return {"ok": False, "error": f"unsupported_scroll_mode: {mode}"}
+
+    res = await asyncio.to_thread(_run_scroll)
+    await asyncio.to_thread(_record, "phone_scroll", req_args, res, t0)
     return res
 
 
@@ -993,8 +1054,10 @@ async def phone_clipboard_get(slot: int = 0) -> dict[str, Any]:
         sid = int(slot)
         if sid == 0:
             slots = await asyncio.to_thread(clipboard_store.list_slots)
+            active_push_slot = await asyncio.to_thread(clipboard_store.get_active_push_slot_id)
             res = {
                 "ok": True,
+                "active_push_slot": active_push_slot,
                 "non_empty_count": sum(1 for item in slots if item.get("content")),
                 "slots": slots,
                 "path": str(clipboard_store.path),
@@ -1018,6 +1081,81 @@ async def phone_clipboard_get(slot: int = 0) -> dict[str, Any]:
         {"ok": res.get("ok"), "error": res.get("error")},
         t0,
     )
+    return res
+
+
+@mcp.tool()
+async def phone_clipboard_push(
+    content: str | None = None,
+    slot: int = DEFAULT_PUSH_SLOT,
+    shortcut: str = "ClipPull",
+    ime_commit: bool = True,
+    trigger_hid: bool = True,
+    spotlight_wait_sec: float = 0.45,
+    search_wait_sec: float = 0.45,
+    ime_commit_wait_sec: float = 0.18,
+) -> dict[str, Any]:
+    """主动推送指定槽位（默认 1）到大段文本共享剪贴板，设置 active_push_slot 并可选通过 Spotlight 触发手机端快捷指令（只写入手机系统剪贴板，不自动粘贴，不清空槽位）。"""
+    t0 = time.perf_counter()
+    clean_shortcut = (shortcut or "").strip() or "ClipPull"
+    req_args = {
+        "slot": slot,
+        "has_content": content is not None,
+        "length": len(content) if content is not None else None,
+        "shortcut": clean_shortcut,
+        "ime_commit": bool(ime_commit),
+        "trigger_hid": bool(trigger_hid),
+    }
+    if isinstance(slot, bool):
+        res: dict[str, Any] = {"ok": False, "error": "invalid_slot_id"}
+        await asyncio.to_thread(_record, "phone_clipboard_push", req_args, res, t0)
+        return res
+
+    try:
+        sid = clipboard_store._validate_slot_id(slot)
+        if content is not None:
+            slot_data = await asyncio.to_thread(clipboard_store.set_slot, sid, content)
+        else:
+            slot_data = await asyncio.to_thread(clipboard_store.get_slot, sid)
+    except ValueError as exc:
+        res = {"ok": False, "error": str(exc)}
+        await asyncio.to_thread(_record, "phone_clipboard_push", req_args, res, t0)
+        return res
+
+    if not slot_data.get("content"):
+        res = {"ok": False, "error": "slot_empty", "slot": sid}
+        await asyncio.to_thread(_record, "phone_clipboard_push", req_args, res, t0)
+        return res
+
+    await asyncio.to_thread(clipboard_store.set_active_push_slot, sid)
+
+    spot_res: Any = None
+    spot_ok = True
+    if trigger_hid:
+        spot_res = await phone_spotlight_run(
+            query=clean_shortcut,
+            ime_commit=ime_commit,
+            verify_capture=False,
+            spotlight_wait_sec=spotlight_wait_sec,
+            search_wait_sec=search_wait_sec,
+            ime_commit_wait_sec=ime_commit_wait_sec,
+        )
+        spot_ok = isinstance(spot_res, dict) and bool(spot_res.get("ok"))
+
+    res = {
+        "ok": spot_ok,
+        "slot": sid,
+        "active_push_slot": sid,
+        "length": len(slot_data["content"]),
+        "truncated": bool(slot_data.get("truncated", False)),
+        "shortcut": clean_shortcut,
+        "triggered_hid": bool(trigger_hid),
+        "spotlight": spot_res,
+        "path": str(clipboard_store.path),
+    }
+    if not spot_ok and isinstance(spot_res, dict) and spot_res.get("error"):
+        res["error"] = spot_res["error"]
+    await asyncio.to_thread(_record, "phone_clipboard_push", req_args, res, t0)
     return res
 
 

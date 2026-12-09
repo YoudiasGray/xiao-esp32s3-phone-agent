@@ -174,6 +174,21 @@ def main(argv: list[str] | None = None) -> int:
     p_swipe.add_argument("y2", type=float)
     p_swipe.add_argument("--duration", type=int, default=350)
     p_swipe.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_swipe.add_argument("--profile", choices=["linear", "ease_out", "fling"], default=None)
+    p_swipe.add_argument("--brake-ms", type=int, default=None)
+    p_swipe.add_argument("--hold-end-ms", type=int, default=None)
+
+    p_scroll = sub.add_parser("scroll")
+    p_scroll.add_argument("--mode", choices=["precise", "fast"], default="precise")
+    p_scroll.add_argument("--dy", type=float, default=0.30)
+    p_scroll.add_argument("--direction", choices=["down", "up", "left", "right"], default="down")
+    p_scroll.add_argument("--intensity", choices=["light", "medium", "hard"], default="medium")
+    p_scroll.add_argument("--count", type=int, default=1)
+    p_scroll.add_argument("--x", type=float, default=0.5)
+    p_scroll.add_argument("--slop", type=float, default=None)
+    p_scroll.add_argument("--brake-ms", type=int, default=140)
+    p_scroll.add_argument("--hold-end-ms", type=int, default=60)
+    p_scroll.add_argument("--settle-sec", type=float, default=0.65)
 
     p_click = sub.add_parser("click")
     p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
@@ -235,16 +250,44 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "long-press":
             res = client.request("long_press", x=args.x, y=args.y, ms=args.ms, button=args.button, timeout=20.0)
         elif args.action == "swipe":
-            res = client.request(
-                "swipe",
-                x1=args.x1,
-                y1=args.y1,
-                x2=args.x2,
-                y2=args.y2,
-                duration_ms=args.duration,
-                button=args.button,
-                timeout=20.0,
-            )
+            swipe_kw: dict[str, Any] = {
+                "x1": args.x1,
+                "y1": args.y1,
+                "x2": args.x2,
+                "y2": args.y2,
+                "duration_ms": args.duration,
+                "button": args.button,
+                "timeout": 20.0,
+            }
+            if args.profile is not None:
+                swipe_kw["profile"] = args.profile
+            if args.brake_ms is not None:
+                swipe_kw["brake_ms"] = args.brake_ms
+            if args.hold_end_ms is not None:
+                swipe_kw["hold_end_ms"] = args.hold_end_ms
+            res = client.request("swipe", **swipe_kw)
+        elif args.action == "scroll":
+            try:
+                from host.scroll_controller import ScrollController
+            except ImportError:
+                from scroll_controller import ScrollController
+            sc = ScrollController(client)
+            if args.mode == "fast":
+                res = sc.fast_scroll(
+                    direction=args.direction,
+                    intensity=args.intensity,
+                    count=args.count,
+                    x=args.x,
+                    settle_sec=args.settle_sec,
+                )
+            else:
+                res = sc.precise_scroll(
+                    dy=args.dy,
+                    x=args.x,
+                    slop=args.slop,
+                    brake_ms=args.brake_ms,
+                    hold_end_ms=args.hold_end_ms,
+                )
         elif args.action == "click":
             res = client.request("mouse_click", button=args.button, count=args.count)
         elif args.action == "drag":

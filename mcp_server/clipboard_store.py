@@ -12,6 +12,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_CLIPBOARD_SLOTS = 10
 MAX_CLIPBOARD_TEXT_LEN = 20000
+DEFAULT_PUSH_SLOT = 1
+DEFAULT_PULL_SLOT = 2
 
 
 def _now_iso() -> str:
@@ -53,17 +55,26 @@ class ClipboardStore:
             raise ValueError("invalid_slot_id")
         return sid
 
-    def _load_locked(self) -> list[dict[str, Any]]:
+    def _load_state_locked(self) -> tuple[list[dict[str, Any]], int]:
         slots = _empty_slots()
+        active_push_slot = DEFAULT_PUSH_SLOT
         if not self.path.is_file():
-            return slots
+            return slots, active_push_slot
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except Exception:
-            return slots
-        raw_slots = raw.get("slots") if isinstance(raw, dict) else raw
+            return slots, active_push_slot
+        if isinstance(raw, dict):
+            raw_active = raw.get("active_push_slot", DEFAULT_PUSH_SLOT)
+            try:
+                active_push_slot = self._validate_slot_id(raw_active)
+            except ValueError:
+                active_push_slot = DEFAULT_PUSH_SLOT
+            raw_slots = raw.get("slots")
+        else:
+            raw_slots = raw
         if not isinstance(raw_slots, list):
-            return slots
+            return slots, active_push_slot
         for idx, item in enumerate(raw_slots[:MAX_CLIPBOARD_SLOTS], start=1):
             if isinstance(item, str):
                 slots[idx - 1] = {
@@ -79,11 +90,27 @@ class ClipboardStore:
                     "content": content,
                     "updated_at": str(updated_at) if updated_at else None,
                 }
+        return slots, active_push_slot
+
+    def _load_locked(self) -> list[dict[str, Any]]:
+        slots, _ = self._load_state_locked()
         return slots
 
-    def _save_locked(self, slots: list[dict[str, Any]]) -> None:
+    def _save_locked(
+        self,
+        slots: list[dict[str, Any]],
+        active_push_slot: int | None = None,
+    ) -> None:
+        if active_push_slot is None:
+            _, active_push_slot = self._load_state_locked()
+        else:
+            active_push_slot = self._validate_slot_id(active_push_slot)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, "slots": slots}
+        payload = {
+            "version": 1,
+            "active_push_slot": active_push_slot,
+            "slots": slots,
+        }
         tmp = self.path.with_name(f"{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
@@ -98,20 +125,46 @@ class ClipboardStore:
             slots = self._load_locked()
             return dict(slots[sid - 1])
 
+    def get_active_push_slot_id(self) -> int:
+        """Return the currently selected active push slot ID (1..10)."""
+        with self._lock:
+            _, active_push_slot = self._load_state_locked()
+            return active_push_slot
+
+    def set_active_push_slot(self, slot_id: int) -> dict[str, Any]:
+        """Persist active_push_slot (1..10) and return the pointer plus slot snapshot."""
+        sid = self._validate_slot_id(slot_id)
+        with self._lock:
+            slots, _ = self._load_state_locked()
+            self._save_locked(slots, active_push_slot=sid)
+            return {
+                "active_push_slot": sid,
+                "slot": dict(slots[sid - 1]),
+            }
+
+    def get_active_slot(self) -> dict[str, Any]:
+        """Return active_push_slot ID and its slot data without mutating or clearing it."""
+        with self._lock:
+            slots, active_push_slot = self._load_state_locked()
+            return {
+                "active_push_slot": active_push_slot,
+                "slot": dict(slots[active_push_slot - 1]),
+            }
+
     def set_slot(self, slot_id: int, content: str) -> dict[str, Any]:
         sid = self._validate_slot_id(slot_id)
         text = str(content if content is not None else "")
         truncated = len(text) > MAX_CLIPBOARD_TEXT_LEN
         clipped = text[:MAX_CLIPBOARD_TEXT_LEN]
         with self._lock:
-            slots = self._load_locked()
+            slots, active_push_slot = self._load_state_locked()
             updated = {
                 "id": sid,
                 "content": clipped,
                 "updated_at": _now_iso(),
             }
             slots[sid - 1] = updated
-            self._save_locked(slots)
+            self._save_locked(slots, active_push_slot=active_push_slot)
             out = dict(updated)
             out["truncated"] = truncated
             return out
@@ -119,14 +172,14 @@ class ClipboardStore:
     def clear_slot(self, slot_id: int) -> dict[str, Any]:
         sid = self._validate_slot_id(slot_id)
         with self._lock:
-            slots = self._load_locked()
+            slots, active_push_slot = self._load_state_locked()
             cleared = {
                 "id": sid,
                 "content": "",
                 "updated_at": _now_iso(),
             }
             slots[sid - 1] = cleared
-            self._save_locked(slots)
+            self._save_locked(slots, active_push_slot=active_push_slot)
             return dict(cleared)
 
     def set_all(self, contents: list[str]) -> list[dict[str, Any]]:
@@ -134,6 +187,7 @@ class ClipboardStore:
             raise ValueError("invalid_slots_payload")
         now = _now_iso()
         with self._lock:
+            _, active_push_slot = self._load_state_locked()
             slots = _empty_slots()
             for idx in range(1, MAX_CLIPBOARD_SLOTS + 1):
                 raw_item = contents[idx - 1] if idx - 1 < len(contents) else ""
@@ -145,11 +199,12 @@ class ClipboardStore:
                     "content": text,
                     "updated_at": now if text else None,
                 }
-            self._save_locked(slots)
+            self._save_locked(slots, active_push_slot=active_push_slot)
             return [dict(item) for item in slots]
 
     def clear_all(self) -> list[dict[str, Any]]:
         with self._lock:
+            _, active_push_slot = self._load_state_locked()
             slots = _empty_slots()
-            self._save_locked(slots)
+            self._save_locked(slots, active_push_slot=active_push_slot)
             return [dict(item) for item in slots]

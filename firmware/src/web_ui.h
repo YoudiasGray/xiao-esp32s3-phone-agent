@@ -184,6 +184,7 @@ async function refreshStatus() {
       ['固件版本 / 板型', (d.fw_version || '-') + ' / ' + (d.board_variant || '-')],
       ['设备名称 / mDNS', (d.ble_name || '-') + ' / http://' + (d.mdns || 'xiao-hid') + '.local'],
       ['Wi-Fi 状态 / IP', wifiText],
+      ['PC 监控台锚点', d.monitor_url || '未上报 (启动监控台自动同步)'],
       ['热点兜底 (AP)', d.ap_active ? (d.ap_ssid + ' (' + d.ap_ip + ')') : '已关闭'],
       ['指针模式 / 坐标', (d.hid_pointer_mode || 'absolute') + ' (' + (d.abs_x ?? '-') + ', ' + (d.abs_y ?? '-') + ')'],
       ['芯片 / PSRAM / 温度', (d.chip_model || '-') + ' | PSRAM ' + Math.round((d.psram_free || 0) / 1024) + ' KB | ' + (d.temp_c || '-') + ' °C'],

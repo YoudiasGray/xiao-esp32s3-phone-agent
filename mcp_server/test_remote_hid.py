@@ -26,6 +26,7 @@ class _FakeSerialClient:
         self.open_count = 0
         self.close_count = 0
         self.requests: list[tuple[str, dict]] = []
+        self.timeouts: list[float] = []
         self._ser = type("_Ser", (), {"is_open": True})()
 
     def open(self) -> None:
@@ -39,6 +40,7 @@ class _FakeSerialClient:
 
     def request(self, cmd: str, timeout: float = 6.0, **params: object) -> dict:
         self.requests.append((cmd, dict(params)))
+        self.timeouts.append(timeout)
         self.log.append(f"req:{cmd}")
         return {"ok": True, "cmd": cmd, **params}
 
@@ -185,6 +187,13 @@ class RemoteHidTests(unittest.TestCase):
             r3 = bridge.execute("mouse_goto", x=0.5, y=0.5)
             self.assertTrue(r3["ok"])
             self.assertEqual(len(created), 2)
+
+            r4 = bridge.execute("key_text", text="ClipPull", timeout=25.0)
+            self.assertTrue(r4["ok"])
+            self.assertEqual(r4["text"], "ClipPull")
+            self.assertNotIn("timeout", r4)
+            self.assertEqual(created[1].timeouts[-1], 25.0)
+
             bridge.release()
             self.assertEqual(created[1].close_count, 1)
         finally:
