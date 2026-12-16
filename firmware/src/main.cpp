@@ -85,7 +85,14 @@ static uint16_t cfgTapHoldMs = 55;
 static uint16_t cfgSwipeHoldEndMs = 120;
 
 // Keep-Awake state (persisted in NVS xiao_cfg; ttl_sec=0 means permanent)
+enum KeepAwakeMode : uint8_t {
+    KA_MODE_KEY_CTRL = 0, // Left Ctrl tap 20ms (no typing/IME side-effect, resets iOS auto-lock)
+    KA_MODE_KEY_F15  = 1, // F15 (0x6A) tap 20ms (non-printing HID key)
+    KA_MODE_MOUSE    = 2, // Absolute pointer micro-nudge (+/- jitter)
+    KA_MODE_BOTH     = 3, // Left Ctrl tap + absolute mouse nudge
+};
 static bool keepAwakeEnabled = false;
+static uint8_t keepAwakeMode = KA_MODE_KEY_CTRL;
 static uint16_t keepAwakeIntervalSec = 18;
 static uint32_t keepAwakeTtlSec = 0;
 static uint16_t keepAwakeJitter = 48;
@@ -93,6 +100,28 @@ static uint32_t keepAwakeStartMs = 0;
 static uint32_t keepAwakePulseCount = 0;
 static bool keepAwakePulseDir = false;
 static uint32_t lastHidActivityMs = 0;
+
+static const char* keepAwakeModeToStr(uint8_t mode) {
+    switch (mode) {
+        case KA_MODE_KEY_CTRL: return "key_ctrl";
+        case KA_MODE_KEY_F15:  return "key_f15";
+        case KA_MODE_MOUSE:    return "mouse";
+        case KA_MODE_BOTH:     return "both";
+        default:               return "key_ctrl";
+    }
+}
+
+static bool parseKeepAwakeMode(const char* raw, uint8_t& outMode) {
+    if (!raw || !raw[0]) return false;
+    String s = raw;
+    s.trim();
+    s.toLowerCase();
+    if (s == "key_ctrl" || s == "ctrl") { outMode = KA_MODE_KEY_CTRL; return true; }
+    if (s == "key_f15" || s == "f15")   { outMode = KA_MODE_KEY_F15;  return true; }
+    if (s == "mouse")                   { outMode = KA_MODE_MOUSE;    return true; }
+    if (s == "both")                    { outMode = KA_MODE_BOTH;     return true; }
+    return false;
+}
 
 // Runtime state
 static bool bootLastSample = false;
@@ -225,6 +254,8 @@ static void loadConfig() {
     cfgApiToken = prefs.getString("api_token", "");
     cfgMonitorUrl = prefs.getString("mon_url", "");
     keepAwakeEnabled = prefs.getBool("ka_en", false);
+    keepAwakeMode = prefs.getUChar("ka_mode", KA_MODE_KEY_CTRL);
+    if (keepAwakeMode > KA_MODE_BOTH) keepAwakeMode = KA_MODE_KEY_CTRL;
     keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 18), 5, 300));
     keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 0), 0, 86400));
     keepAwakeJitter = static_cast<uint16_t>(constrain(prefs.getUShort("ka_jit", 48), 1, 256));
@@ -265,6 +296,9 @@ static void saveKeepAwakePrefs() {
     prefs.begin("xiao_cfg", false);
     if (!prefs.isKey("ka_en") || prefs.getBool("ka_en", false) != keepAwakeEnabled) {
         prefs.putBool("ka_en", keepAwakeEnabled);
+    }
+    if (!prefs.isKey("ka_mode") || prefs.getUChar("ka_mode", KA_MODE_KEY_CTRL) != keepAwakeMode) {
+        prefs.putUChar("ka_mode", keepAwakeMode);
     }
     if (!prefs.isKey("ka_int") || prefs.getUShort("ka_int", 18) != keepAwakeIntervalSec) {
         prefs.putUShort("ka_int", keepAwakeIntervalSec);
@@ -775,6 +809,7 @@ static void populateBleStatus(JsonDocument& resp) {
     resp["abs_x"] = roundf((static_cast<float>(currentAbsX) / ABS_MAX) * 10000.0f) / 10000.0f;
     resp["abs_y"] = roundf((static_cast<float>(currentAbsY) / ABS_MAX) * 10000.0f) / 10000.0f;
     resp["keep_awake_enabled"] = keepAwakeEnabled;
+    resp["keep_awake_mode"] = keepAwakeModeToStr(keepAwakeMode);
     resp["keep_awake_interval_sec"] = keepAwakeIntervalSec;
     resp["keep_awake_ttl_sec"] = keepAwakeTtlSec;
     resp["keep_awake_jitter"] = keepAwakeJitter;
@@ -837,17 +872,20 @@ static void scheduleRestart() {
     restartAtMs = millis() + 350;
 }
 
-static void tickKeepAwake() {
-    if (!keepAwakeEnabled || !bleConnected || !bleEncrypted || currentMouseButtons != 0 || !inputMouse) {
-        return;
+static void fireKeepAwakePulse() {
+    bool didSend = false;
+    if ((keepAwakeMode == KA_MODE_KEY_CTRL || keepAwakeMode == KA_MODE_BOTH) && inputKbd) {
+        sendKeyboardReport(0x01, 0x00);
+        delay(20);
+        sendKeyboardReport(0x00, 0x00);
+        didSend = true;
+    } else if (keepAwakeMode == KA_MODE_KEY_F15 && inputKbd) {
+        sendKeyboardReport(0x00, 0x6A);
+        delay(20);
+        sendKeyboardReport(0x00, 0x00);
+        didSend = true;
     }
-    uint32_t now = millis();
-    if (keepAwakeTtlSec > 0 && (now - keepAwakeStartMs) >= (keepAwakeTtlSec * 1000UL)) {
-        keepAwakeEnabled = false;
-        keepAwakeStartMs = 0;
-        return;
-    }
-    if ((now - lastHidActivityMs) >= (static_cast<uint32_t>(keepAwakeIntervalSec) * 1000UL)) {
+    if ((keepAwakeMode == KA_MODE_MOUSE || keepAwakeMode == KA_MODE_BOTH) && inputMouse) {
         int32_t step = keepAwakePulseDir
             ? static_cast<int32_t>(keepAwakeJitter)
             : -static_cast<int32_t>(keepAwakeJitter);
@@ -857,8 +895,31 @@ static void tickKeepAwake() {
         }
         keepAwakePulseDir = !keepAwakePulseDir;
         sendAbsMouseReport(currentMouseButtons, nx, currentAbsY, 0);
-        lastHidActivityMs = now;
+        didSend = true;
+    }
+    if (didSend) {
+        lastHidActivityMs = millis();
         ++keepAwakePulseCount;
+    }
+}
+
+static void tickKeepAwake() {
+    if (!keepAwakeEnabled || !bleConnected || !bleEncrypted || currentMouseButtons != 0) {
+        return;
+    }
+    bool needKbd = (keepAwakeMode == KA_MODE_KEY_CTRL || keepAwakeMode == KA_MODE_KEY_F15);
+    bool needMouse = (keepAwakeMode == KA_MODE_MOUSE);
+    if ((needKbd && !inputKbd) || (needMouse && !inputMouse) || (!inputKbd && !inputMouse)) {
+        return;
+    }
+    uint32_t now = millis();
+    if (keepAwakeTtlSec > 0 && (now - keepAwakeStartMs) >= (keepAwakeTtlSec * 1000UL)) {
+        keepAwakeEnabled = false;
+        keepAwakeStartMs = 0;
+        return;
+    }
+    if ((now - lastHidActivityMs) >= (static_cast<uint32_t>(keepAwakeIntervalSec) * 1000UL)) {
+        fireKeepAwakePulse();
     }
 }
 
@@ -1333,49 +1394,67 @@ static String processCommandDoc(const JsonDocument& req) {
         resp["ap_ip"] = apActive ? WiFi.softAPIP().toString() : "";
     } else if (strcmp(cmd, "keep_awake") == 0) {
         bool mutated = false;
-        if (req["interval_sec"].is<int>() || req["interval_sec"].is<long>()) {
-            keepAwakeIntervalSec = static_cast<uint16_t>(
-                constrain(req["interval_sec"].as<int32_t>(), 5, 300));
-            mutated = true;
-        }
-        if (req["ttl_sec"].is<int>() || req["ttl_sec"].is<long>()) {
-            keepAwakeTtlSec = static_cast<uint32_t>(
-                constrain(req["ttl_sec"].as<int32_t>(), 0, 86400));
-            mutated = true;
-        }
-        if (req["jitter"].is<int>() || req["jitter"].is<long>()) {
-            keepAwakeJitter = static_cast<uint16_t>(
-                constrain(req["jitter"].as<int32_t>(), 1, 256));
-            mutated = true;
-        }
-        if (req["enabled"].is<bool>()) {
-            bool en = req["enabled"].as<bool>();
-            keepAwakeEnabled = en;
-            if (en) {
-                keepAwakeStartMs = millis();
-                lastHidActivityMs = millis();
+        bool modeValid = true;
+        if (req["mode"].is<const char*>()) {
+            uint8_t parsedMode = KA_MODE_KEY_CTRL;
+            if (!parseKeepAwakeMode(req["mode"].as<const char*>(), parsedMode)) {
+                modeValid = false;
+                resp["ok"] = false;
+                resp["error"] = "invalid_keep_awake_mode";
             } else {
-                keepAwakeStartMs = 0;
+                keepAwakeMode = parsedMode;
+                mutated = true;
             }
-            mutated = true;
         }
-        bool persist = req["persist"].is<bool>() ? req["persist"].as<bool>() : mutated;
-        if (persist) {
-            saveKeepAwakePrefs();
+        if (modeValid) {
+            if (req["interval_sec"].is<int>() || req["interval_sec"].is<long>()) {
+                keepAwakeIntervalSec = static_cast<uint16_t>(
+                    constrain(req["interval_sec"].as<int32_t>(), 5, 300));
+                mutated = true;
+            }
+            if (req["ttl_sec"].is<int>() || req["ttl_sec"].is<long>()) {
+                keepAwakeTtlSec = static_cast<uint32_t>(
+                    constrain(req["ttl_sec"].as<int32_t>(), 0, 86400));
+                mutated = true;
+            }
+            if (req["jitter"].is<int>() || req["jitter"].is<long>()) {
+                keepAwakeJitter = static_cast<uint16_t>(
+                    constrain(req["jitter"].as<int32_t>(), 1, 256));
+                mutated = true;
+            }
+            if (req["enabled"].is<bool>()) {
+                bool en = req["enabled"].as<bool>();
+                keepAwakeEnabled = en;
+                if (en) {
+                    keepAwakeStartMs = millis();
+                    lastHidActivityMs = millis();
+                } else {
+                    keepAwakeStartMs = 0;
+                }
+                mutated = true;
+            }
+            if ((req["pulse_now"] | false) && bleConnected && bleEncrypted && currentMouseButtons == 0) {
+                fireKeepAwakePulse();
+            }
+            bool persist = req["persist"].is<bool>() ? req["persist"].as<bool>() : mutated;
+            if (persist) {
+                saveKeepAwakePrefs();
+            }
+            resp["ok"] = true;
+            resp["persisted"] = persist;
+            resp["keep_awake_enabled"] = keepAwakeEnabled;
+            resp["keep_awake_mode"] = keepAwakeModeToStr(keepAwakeMode);
+            resp["keep_awake_interval_sec"] = keepAwakeIntervalSec;
+            resp["keep_awake_ttl_sec"] = keepAwakeTtlSec;
+            resp["keep_awake_jitter"] = keepAwakeJitter;
+            resp["keep_awake_pulses"] = keepAwakePulseCount;
+            uint32_t kaRemaining = 0;
+            if (keepAwakeEnabled && keepAwakeTtlSec > 0) {
+                uint32_t elapsedSec = (millis() - keepAwakeStartMs) / 1000UL;
+                kaRemaining = (elapsedSec < keepAwakeTtlSec) ? (keepAwakeTtlSec - elapsedSec) : 0;
+            }
+            resp["keep_awake_remaining_sec"] = kaRemaining;
         }
-        resp["ok"] = true;
-        resp["persisted"] = persist;
-        resp["keep_awake_enabled"] = keepAwakeEnabled;
-        resp["keep_awake_interval_sec"] = keepAwakeIntervalSec;
-        resp["keep_awake_ttl_sec"] = keepAwakeTtlSec;
-        resp["keep_awake_jitter"] = keepAwakeJitter;
-        resp["keep_awake_pulses"] = keepAwakePulseCount;
-        uint32_t kaRemaining = 0;
-        if (keepAwakeEnabled && keepAwakeTtlSec > 0) {
-            uint32_t elapsedSec = (millis() - keepAwakeStartMs) / 1000UL;
-            kaRemaining = (elapsedSec < keepAwakeTtlSec) ? (keepAwakeTtlSec - elapsedSec) : 0;
-        }
-        resp["keep_awake_remaining_sec"] = kaRemaining;
     } else if (strcmp(cmd, "hid_config_set") == 0) {
         if (req["tap_wake_nudge"].is<bool>()) {
             cfgTapWakeNudge = req["tap_wake_nudge"].as<bool>();

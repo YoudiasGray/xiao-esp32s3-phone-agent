@@ -924,16 +924,19 @@ async def phone_check_connection(attempt_reconnect: bool = False) -> str:
 @mcp.tool()
 async def phone_keep_awake(
     enabled: bool | None = None,
+    mode: str | None = None,
     interval_sec: int | None = None,
     ttl_sec: int | None = None,
     jitter: int | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """控制开发板蓝牙防锁屏保活（Keep-Awake）：在 BLE 已加密连接且空闲时周期性微幅唤醒指针。"""
+    """控制开发板蓝牙防锁屏保活（Keep-Awake）：默认使用无副作用 Left Ctrl 修饰键脉冲防锁屏（支持 key_ctrl/key_f15/mouse/both）。"""
     t0 = time.perf_counter()
     patch: dict[str, Any] = {}
     if enabled is not None:
         patch["enabled"] = enabled
+    if mode is not None:
+        patch["mode"] = mode
     if interval_sec is not None:
         patch["interval_sec"] = interval_sec
     if ttl_sec is not None:
@@ -947,6 +950,7 @@ async def phone_keep_awake(
     ka = st["keep_awake"]
     req_kwargs: dict[str, Any] = {
         "enabled": bool(ka["enabled"]) if enabled is None else bool(enabled),
+        "mode": str(ka.get("mode", "key_ctrl")),
         "interval_sec": int(ka["interval_sec"]),
         "ttl_sec": int(ka["ttl_sec"]),
         "jitter": int(ka["jitter"]),

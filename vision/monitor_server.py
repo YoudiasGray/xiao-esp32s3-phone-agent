@@ -1707,6 +1707,7 @@ def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
                 "keep_awake",
                 timeout=4.0,
                 enabled=bool(ka.get("enabled", False)),
+                mode=str(ka.get("mode", "key_ctrl")),
                 interval_sec=int(ka.get("interval_sec", 18)),
                 ttl_sec=int(ka.get("ttl_sec", 0)),
                 jitter=int(ka.get("jitter", 48)),
@@ -2875,7 +2876,7 @@ def _make_handler(state: _MonitorState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/keep_awake":
                 current_ka = state.settings_store.get()["keep_awake"]
                 ka_patch: dict[str, Any] = {}
-                for key in ("enabled", "auto_on_session", "interval_sec", "ttl_sec", "jitter"):
+                for key in ("enabled", "auto_on_session", "mode", "interval_sec", "ttl_sec", "jitter"):
                     if key in body and body[key] is not None:
                         ka_patch[key] = body[key]
                 if not ka_patch:

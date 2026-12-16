@@ -17,6 +17,7 @@ DEFAULT_PLATFORM_SETTINGS: dict[str, dict[str, Any]] = {
     "keep_awake": {
         "enabled": False,
         "auto_on_session": True,
+        "mode": "key_ctrl",
         "interval_sec": 18,
         "ttl_sec": 0,
         "jitter": 48,
@@ -115,12 +116,15 @@ def sanitize_platform_settings(
 
     ka_in = src.get("keep_awake") if isinstance(src.get("keep_awake"), dict) else {}
     ka_base = seed["keep_awake"]
+    raw_ka_mode = str(ka_in.get("mode", ka_base.get("mode", "key_ctrl")) or "").strip().lower()
+    ka_mode = raw_ka_mode if raw_ka_mode in {"key_ctrl", "key_f15", "mouse", "both"} else str(ka_base.get("mode", "key_ctrl"))
     ka = {
         "enabled": _coerce_bool(ka_in.get("enabled", ka_base["enabled"]), bool(ka_base["enabled"])),
         "auto_on_session": _coerce_bool(
             ka_in.get("auto_on_session", ka_base["auto_on_session"]),
             bool(ka_base["auto_on_session"]),
         ),
+        "mode": ka_mode,
         "interval_sec": _clamp_int(
             ka_in.get("interval_sec", ka_base["interval_sec"]),
             5,
@@ -317,6 +321,7 @@ def extract_device_settings_patch(resp: dict[str, Any] | None) -> dict[str, dict
     patch: dict[str, dict[str, Any]] = {}
     ka_map = {
         "keep_awake_enabled": "enabled",
+        "keep_awake_mode": "mode",
         "keep_awake_interval_sec": "interval_sec",
         "keep_awake_ttl_sec": "ttl_sec",
         "keep_awake_jitter": "jitter",
