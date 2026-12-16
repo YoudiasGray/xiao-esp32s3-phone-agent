@@ -236,6 +236,33 @@ function Quote-Arg {
     return '"' + $escaped + '"'
 }
 
+function Convert-JsonTimestampToUtc {
+    param($Value)
+    try {
+        if ($null -eq $Value) { return $null }
+        if ($Value -is [datetimeoffset]) {
+            return $Value.ToUniversalTime()
+        }
+        if ($Value -is [datetime]) {
+            $dt = if ($Value.Kind -eq [System.DateTimeKind]::Unspecified) {
+                [datetime]::SpecifyKind($Value, [System.DateTimeKind]::Utc)
+            } else {
+                $Value.ToUniversalTime()
+            }
+            return [datetimeoffset]$dt
+        }
+        $s = [string]$Value
+        if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+        return [datetimeoffset]::Parse(
+            $s,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::AssumeUniversal
+        ).ToUniversalTime()
+    } catch {
+        return $null
+    }
+}
+
 function Convert-CimDateToUtcIso {
     param($CimDate)
     try {
@@ -303,22 +330,21 @@ function Get-XiaoAirPlayState {
 
     if ($pidFileExists) {
         $recordedPid = [int](Get-JsonProp $pidData 'pid' 0)
-        $recordedUtc = [string](Get-JsonProp $pidData 'pid_start_utc' '')
+        $recordedUtcVal = Get-JsonProp $pidData 'pid_start_utc' $null
         $matchedSup = $null
         if ($recordedPid -gt 0) {
             $matchedSup = $supervisors | Where-Object { [int]$_.ProcessId -eq $recordedPid } | Select-Object -First 1
         }
         if ($null -eq $matchedSup) {
             $stalePidFile = $true
-        } elseif (-not [string]::IsNullOrWhiteSpace($recordedUtc)) {
+        } else {
+            $recordedDto = Convert-JsonTimestampToUtc -Value $recordedUtcVal
             $actualUtc = Convert-CimDateToUtcIso -CimDate $matchedSup.CreationDate
-            if ($null -ne $actualUtc) {
-                try {
-                    $delta = [Math]::Abs(([datetimeoffset]::Parse($actualUtc) - [datetimeoffset]::Parse($recordedUtc)).TotalSeconds)
-                    if ($delta -gt 5) {
-                        $stalePidFile = $true
-                    }
-                } catch {
+            $actualDto = Convert-JsonTimestampToUtc -Value $actualUtc
+            if ($null -ne $recordedDto -and $null -ne $actualDto) {
+                $delta = [Math]::Abs(($actualDto - $recordedDto).TotalSeconds)
+                if ($delta -gt 5) {
+                    $stalePidFile = $true
                 }
             }
         }
