@@ -604,7 +604,7 @@ function updateKeepAwakeUI(ka, mon) {
   const ttlNum = Number(ka && ka.ttl_sec != null ? ka.ttl_sec : 0);
   const ttlLabel = ttlNum === 0 ? '永久' : `${ttlNum}s`;
   let text = keepAwakeEnabled
-    ? `保活：开启 (${(ka && ka.interval_sec) || 18}s·${ttlLabel})`
+    ? `保活：开启 (${(ka && ka.interval_sec) || 8}s·${ttlLabel})`
     : '保活：关闭';
   if (outOfSync) {
     text += ' · 未同步芯片';
@@ -1180,7 +1180,7 @@ function applyToForm(data) {
 
   $('ka_enabled').checked = !!ka.enabled;
   $('ka_auto_on_session').checked = !!ka.auto_on_session;
-  $('ka_interval_sec').value = ka.interval_sec ?? 18;
+  $('ka_interval_sec').value = ka.interval_sec ?? 8;
   $('ka_ttl_sec').value = ka.ttl_sec ?? 0;
   $('ka_jitter').value = ka.jitter ?? 48;
 
@@ -1706,9 +1706,9 @@ def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
             ka_res = transport.request(
                 "keep_awake",
                 timeout=4.0,
-                enabled=bool(ka.get("enabled", False)),
+                enabled=bool(ka.get("enabled", True)),
                 mode=str(ka.get("mode", "key_ctrl")),
-                interval_sec=int(ka.get("interval_sec", 18)),
+                interval_sec=int(ka.get("interval_sec", 8)),
                 ttl_sec=int(ka.get("ttl_sec", 0)),
                 jitter=int(ka.get("jitter", 48)),
                 persist=bool(payload.get("persist", True)),

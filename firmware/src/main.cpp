@@ -84,16 +84,16 @@ static uint16_t cfgTapPreDelayMs = 80;
 static uint16_t cfgTapHoldMs = 55;
 static uint16_t cfgSwipeHoldEndMs = 120;
 
-// Keep-Awake state (persisted in NVS xiao_cfg; ttl_sec=0 means permanent)
+// Keep-Awake state (persisted in NVS xiao_cfg; defaults to enabled, key_ctrl, 8s, ttl_sec=0)
 enum KeepAwakeMode : uint8_t {
     KA_MODE_KEY_CTRL = 0, // Left Ctrl tap 20ms (no typing/IME side-effect, resets iOS auto-lock)
     KA_MODE_KEY_F15  = 1, // F15 (0x6A) tap 20ms (non-printing HID key)
     KA_MODE_MOUSE    = 2, // Absolute pointer micro-nudge (+/- jitter)
     KA_MODE_BOTH     = 3, // Left Ctrl tap + absolute mouse nudge
 };
-static bool keepAwakeEnabled = false;
+static bool keepAwakeEnabled = true;
 static uint8_t keepAwakeMode = KA_MODE_KEY_CTRL;
-static uint16_t keepAwakeIntervalSec = 18;
+static uint16_t keepAwakeIntervalSec = 8;
 static uint32_t keepAwakeTtlSec = 0;
 static uint16_t keepAwakeJitter = 48;
 static uint32_t keepAwakeStartMs = 0;
@@ -253,10 +253,10 @@ static void loadConfig() {
     cfgWifiPass = prefs.getString("wifi_pass", "");
     cfgApiToken = prefs.getString("api_token", "");
     cfgMonitorUrl = prefs.getString("mon_url", "");
-    keepAwakeEnabled = prefs.getBool("ka_en", false);
+    keepAwakeEnabled = prefs.getBool("ka_en", true);
     keepAwakeMode = prefs.getUChar("ka_mode", KA_MODE_KEY_CTRL);
     if (keepAwakeMode > KA_MODE_BOTH) keepAwakeMode = KA_MODE_KEY_CTRL;
-    keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 18), 5, 300));
+    keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 8), 5, 300));
     keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 0), 0, 86400));
     keepAwakeJitter = static_cast<uint16_t>(constrain(prefs.getUShort("ka_jit", 48), 1, 256));
     keepAwakeStartMs = keepAwakeEnabled ? millis() : 0;
@@ -294,13 +294,13 @@ static bool sanitizeMonitorUrl(const String& raw, String& outClean) {
 
 static void saveKeepAwakePrefs() {
     prefs.begin("xiao_cfg", false);
-    if (!prefs.isKey("ka_en") || prefs.getBool("ka_en", false) != keepAwakeEnabled) {
+    if (!prefs.isKey("ka_en") || prefs.getBool("ka_en", true) != keepAwakeEnabled) {
         prefs.putBool("ka_en", keepAwakeEnabled);
     }
     if (!prefs.isKey("ka_mode") || prefs.getUChar("ka_mode", KA_MODE_KEY_CTRL) != keepAwakeMode) {
         prefs.putUChar("ka_mode", keepAwakeMode);
     }
-    if (!prefs.isKey("ka_int") || prefs.getUShort("ka_int", 18) != keepAwakeIntervalSec) {
+    if (!prefs.isKey("ka_int") || prefs.getUShort("ka_int", 8) != keepAwakeIntervalSec) {
         prefs.putUShort("ka_int", keepAwakeIntervalSec);
     }
     if (!prefs.isKey("ka_ttl") || prefs.getUInt("ka_ttl", 0) != keepAwakeTtlSec) {
