@@ -39,3 +39,9 @@ playbooks/local/*.json
 .DS_Store
 Thumbs.db
 *.log
+
+# Windows AirPlay Control Panel build/deploy outputs
+tools/xiao-airplay-control/bin/
+tools/xiao-airplay-control/obj/
+tools/xiao-airplay-control/deploy.json
+tools/xiao-airplay-control/VERSION.txt
