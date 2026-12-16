@@ -247,7 +247,7 @@ async function clearBonds() {
 
 async function saveKeepAwake(enabled, persist) {
   const payload = {
-    interval_sec: parseInt($('kaInterval').value, 10) || 18,
+    interval_sec: parseInt($('kaInterval').value, 10) || 8,
     ttl_sec: parseInt($('kaTtl').value, 10) || 0,
     jitter: parseInt($('kaJitter').value, 10) || 48,
     persist: !!persist,

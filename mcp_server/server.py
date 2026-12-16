@@ -1209,7 +1209,7 @@ async def session_finish(
     )
     try:
         ka = (await asyncio.to_thread(settings_store.get))["keep_awake"]
-        if ka.get("auto_on_session"):
+        if ka.get("auto_on_session") and not ka.get("enabled"):
             await transport.arequest("keep_awake", timeout=3.0, enabled=False)
     except Exception:
         pass

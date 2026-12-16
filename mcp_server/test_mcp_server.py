@@ -362,7 +362,9 @@ class PlaybookAndMcpTests(unittest.TestCase):
                         sg = await session.call_tool("platform_settings_get", {})
                         sg_data = json.loads(sg.content[0].text)
                         self.assertTrue(sg_data["ok"])
-                        self.assertEqual(sg_data["settings"]["keep_awake"]["interval_sec"], 18)
+                        self.assertTrue(sg_data["settings"]["keep_awake"]["enabled"])
+                        self.assertEqual(sg_data["settings"]["keep_awake"]["interval_sec"], 8)
+                        self.assertEqual(sg_data["settings"]["keep_awake"]["ttl_sec"], 0)
 
                         su = await session.call_tool(
                             "platform_settings_update",
