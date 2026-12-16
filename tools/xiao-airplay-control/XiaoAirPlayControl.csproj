@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>XiaoAirPlayControl</AssemblyName>
+    <RootNamespace>XiaoAirPlayControl</RootNamespace>
+
+    <AppBaseVersion Condition="'$(AppBaseVersion)' == ''">1.2.0</AppBaseVersion>
+    <BuildDateStamp Condition="'$(BuildDateStamp)' == ''">$([System.DateTime]::Now.ToString('yyyyMMdd'))</BuildDateStamp>
+    <BuildYear Condition="'$(BuildYear)' == ''">$([System.DateTime]::Now.ToString('yyyy'))</BuildYear>
+    <BuildMonthDay Condition="'$(BuildMonthDay)' == ''">$([System.DateTime]::Now.ToString('MMdd'))</BuildMonthDay>
+    <GitShortSha Condition="'$(GitShortSha)' == ''">local</GitShortSha>
+
+    <Version>$(AppBaseVersion)</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.$(BuildYear).$(BuildMonthDay)</FileVersion>
+    <InformationalVersion>v$(AppBaseVersion)-$(BuildDateStamp).$(GitShortSha)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+</Project>
