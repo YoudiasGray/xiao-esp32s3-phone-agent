@@ -418,9 +418,10 @@ class ScreenCaptureTests(unittest.TestCase):
             store = PlatformSettingsStore(settings_path=cfg_path)
 
             defaults = store.get()
-            self.assertFalse(defaults["keep_awake"]["enabled"])
+            self.assertTrue(defaults["keep_awake"]["enabled"])
             self.assertTrue(defaults["keep_awake"]["auto_on_session"])
-            self.assertEqual(defaults["keep_awake"]["interval_sec"], 18)
+            self.assertEqual(defaults["keep_awake"]["interval_sec"], 8)
+            self.assertEqual(defaults["keep_awake"]["ttl_sec"], 0)
             self.assertEqual(defaults["hid"]["swipe_hold_end_ms"], 120)
             self.assertEqual(defaults["scroll_capture"]["max_pages"], 30)
             self.assertEqual(defaults["monitor"]["refresh_ms"], 700)
@@ -521,7 +522,9 @@ class ScreenCaptureTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 s_data = json.loads(raw)
                 self.assertTrue(s_data["ok"])
-                self.assertEqual(s_data["settings"]["keep_awake"]["interval_sec"], 18)
+                self.assertTrue(s_data["settings"]["keep_awake"]["enabled"])
+                self.assertEqual(s_data["settings"]["keep_awake"]["interval_sec"], 8)
+                self.assertEqual(s_data["settings"]["keep_awake"]["ttl_sec"], 0)
 
                 st, _, latest_raw = _req(port, "GET", "/api/latest")
                 self.assertEqual(st, 200)
@@ -605,7 +608,10 @@ class ScreenCaptureTests(unittest.TestCase):
                     body=b'{"reset":true}',
                 )
                 self.assertEqual(st, 200)
-                self.assertEqual(json.loads(raw)["settings"]["keep_awake"]["interval_sec"], 18)
+                reset_ka = json.loads(raw)["settings"]["keep_awake"]
+                self.assertTrue(reset_ka["enabled"])
+                self.assertEqual(reset_ka["interval_sec"], 8)
+                self.assertEqual(reset_ka["ttl_sec"], 0)
             finally:
                 srv.shutdown()
                 srv.server_close()

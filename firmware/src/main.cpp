@@ -84,10 +84,10 @@ static uint16_t cfgTapPreDelayMs = 80;
 static uint16_t cfgTapHoldMs = 55;
 static uint16_t cfgSwipeHoldEndMs = 120;
 
-// Keep-Awake state (always boots disabled for safety)
-static bool keepAwakeEnabled = false;
-static uint16_t keepAwakeIntervalSec = 18;
-static uint32_t keepAwakeTtlSec = 600;
+// Keep-Awake state (defaults to enabled with 8s interval and continuous ttl=0)
+static bool keepAwakeEnabled = true;
+static uint16_t keepAwakeIntervalSec = 8;
+static uint32_t keepAwakeTtlSec = 0;
 static uint16_t keepAwakeJitter = 48;
 static uint32_t keepAwakeStartMs = 0;
 static uint32_t keepAwakePulseCount = 0;
@@ -224,10 +224,11 @@ static void loadConfig() {
     cfgWifiPass = prefs.getString("wifi_pass", "");
     cfgApiToken = prefs.getString("api_token", "");
     cfgMonitorUrl = prefs.getString("mon_url", "");
-    keepAwakeEnabled = false;
-    keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 18), 5, 300));
-    keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 600), 0, 86400));
+    keepAwakeEnabled = prefs.getBool("ka_en", true);
+    keepAwakeIntervalSec = static_cast<uint16_t>(constrain(prefs.getUShort("ka_int", 8), 5, 300));
+    keepAwakeTtlSec = static_cast<uint32_t>(constrain(prefs.getUInt("ka_ttl", 0), 0, 86400));
     keepAwakeJitter = static_cast<uint16_t>(constrain(prefs.getUShort("ka_jit", 48), 1, 256));
+    keepAwakeStartMs = keepAwakeEnabled ? millis() : 0;
     cfgTapWakeNudge = prefs.getBool("hid_nudge", true);
     cfgTapPreDelayMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_pre", 80), 10, 500));
     cfgTapHoldMs = static_cast<uint16_t>(constrain(prefs.getUShort("hid_hold", 55), 15, 500));
@@ -262,6 +263,7 @@ static bool sanitizeMonitorUrl(const String& raw, String& outClean) {
 
 static void saveKeepAwakePrefs() {
     prefs.begin("xiao_cfg", false);
+    prefs.putBool("ka_en", keepAwakeEnabled);
     prefs.putUShort("ka_int", keepAwakeIntervalSec);
     prefs.putUInt("ka_ttl", keepAwakeTtlSec);
     prefs.putUShort("ka_jit", keepAwakeJitter);

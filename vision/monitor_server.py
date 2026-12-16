@@ -597,7 +597,7 @@ function updateKeepAwakeUI(ka, mon) {
   keepAwakeEnabled = !!(ka && ka.enabled);
   const badge = $('keepAwakeBadge');
   badge.textContent = keepAwakeEnabled
-    ? `保活：开启 (${ka.interval_sec || 18}s)`
+    ? `保活：开启 (${ka.interval_sec || 8}s)`
     : '保活：关闭';
   badge.className = 'pill ' + (keepAwakeEnabled ? 'ok' : '');
   const qbtn = $('keepAwakeQuickBtn');
@@ -1168,8 +1168,8 @@ function applyToForm(data) {
 
   $('ka_enabled').checked = !!ka.enabled;
   $('ka_auto_on_session').checked = !!ka.auto_on_session;
-  $('ka_interval_sec').value = ka.interval_sec ?? 18;
-  $('ka_ttl_sec').value = ka.ttl_sec ?? 600;
+  $('ka_interval_sec').value = ka.interval_sec ?? 8;
+  $('ka_ttl_sec').value = ka.ttl_sec ?? 0;
   $('ka_jitter').value = ka.jitter ?? 48;
 
   $('hid_tap_wake_nudge').checked = !!hid.tap_wake_nudge;
@@ -1683,9 +1683,9 @@ def _default_apply_device(payload: dict[str, Any]) -> dict[str, Any]:
             ka_res = transport.request(
                 "keep_awake",
                 timeout=4.0,
-                enabled=bool(ka.get("enabled", False)),
-                interval_sec=int(ka.get("interval_sec", 18)),
-                ttl_sec=int(ka.get("ttl_sec", 600)),
+                enabled=bool(ka.get("enabled", True)),
+                interval_sec=int(ka.get("interval_sec", 8)),
+                ttl_sec=int(ka.get("ttl_sec", 0)),
                 jitter=int(ka.get("jitter", 48)),
                 persist=bool(payload.get("persist", mode == "all")),
             )

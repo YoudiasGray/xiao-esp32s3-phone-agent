@@ -15,10 +15,10 @@ DEFAULT_SETTINGS_PATH = REPO_ROOT / "logs" / "platform_settings.json"
 
 DEFAULT_PLATFORM_SETTINGS: dict[str, dict[str, Any]] = {
     "keep_awake": {
-        "enabled": False,
+        "enabled": True,
         "auto_on_session": True,
-        "interval_sec": 18,
-        "ttl_sec": 600,
+        "interval_sec": 8,
+        "ttl_sec": 0,
         "jitter": 48,
     },
     "hid": {
