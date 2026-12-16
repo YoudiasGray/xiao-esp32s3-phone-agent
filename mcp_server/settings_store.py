@@ -17,6 +17,7 @@ DEFAULT_PLATFORM_SETTINGS: dict[str, dict[str, Any]] = {
     "keep_awake": {
         "enabled": True,
         "auto_on_session": True,
+        "mode": "key_ctrl",
         "interval_sec": 8,
         "ttl_sec": 0,
         "jitter": 48,
@@ -115,12 +116,15 @@ def sanitize_platform_settings(
 
     ka_in = src.get("keep_awake") if isinstance(src.get("keep_awake"), dict) else {}
     ka_base = seed["keep_awake"]
+    raw_ka_mode = str(ka_in.get("mode", ka_base.get("mode", "key_ctrl")) or "").strip().lower()
+    ka_mode = raw_ka_mode if raw_ka_mode in {"key_ctrl", "key_f15", "mouse", "both"} else str(ka_base.get("mode", "key_ctrl"))
     ka = {
         "enabled": _coerce_bool(ka_in.get("enabled", ka_base["enabled"]), bool(ka_base["enabled"])),
         "auto_on_session": _coerce_bool(
             ka_in.get("auto_on_session", ka_base["auto_on_session"]),
             bool(ka_base["auto_on_session"]),
         ),
+        "mode": ka_mode,
         "interval_sec": _clamp_int(
             ka_in.get("interval_sec", ka_base["interval_sec"]),
             5,
@@ -308,6 +312,42 @@ def sanitize_platform_settings(
         "monitor": monitor,
         "recovery": recovery,
     }
+
+
+def extract_device_settings_patch(resp: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract normalized keep_awake and hid settings patches from a chip response."""
+    if not isinstance(resp, dict):
+        return {}
+    patch: dict[str, dict[str, Any]] = {}
+    ka_map = {
+        "keep_awake_enabled": "enabled",
+        "keep_awake_mode": "mode",
+        "keep_awake_interval_sec": "interval_sec",
+        "keep_awake_ttl_sec": "ttl_sec",
+        "keep_awake_jitter": "jitter",
+    }
+    ka_patch = {
+        dst: resp[src]
+        for src, dst in ka_map.items()
+        if src in resp and resp[src] is not None
+    }
+    if ka_patch:
+        patch["keep_awake"] = ka_patch
+
+    hid_map = {
+        "hid_tap_wake_nudge": "tap_wake_nudge",
+        "hid_tap_pre_delay_ms": "tap_pre_delay_ms",
+        "hid_tap_hold_ms": "tap_hold_ms",
+        "hid_swipe_hold_end_ms": "swipe_hold_end_ms",
+    }
+    hid_patch = {
+        dst: resp[src]
+        for src, dst in hid_map.items()
+        if src in resp and resp[src] is not None
+    }
+    if hid_patch:
+        patch["hid"] = hid_patch
+    return patch
 
 
 class PlatformSettingsStore:
