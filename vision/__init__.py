@@ -5,6 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from vision.human_yield_guard import (
+        AUTH_GATE_KEYWORDS,
+        HumanYieldGuard,
+        HumanYieldResumed,
+        frame_mae,
+        is_blank_frame,
+    )
     from vision.screen_capture import (
         MIRROR_TITLE_PATTERNS,
         CaptureResult,
@@ -22,7 +29,18 @@ if TYPE_CHECKING:
         list_targets,
     )
 
+_YIELD_EXPORTS = {
+    "AUTH_GATE_KEYWORDS",
+    "HumanYieldGuard",
+    "HumanYieldResumed",
+    "frame_mae",
+    "is_blank_frame",
+}
+
 __all__ = [
+    "AUTH_GATE_KEYWORDS",
+    "HumanYieldGuard",
+    "HumanYieldResumed",
     "MIRROR_TITLE_PATTERNS",
     "CaptureResult",
     "capture_android",
@@ -34,6 +52,8 @@ __all__ = [
     "find_latest_live_frame",
     "find_scrcpy",
     "find_uxplay",
+    "frame_mae",
+    "is_blank_frame",
     "list_android_devices",
     "list_mirror_windows",
     "list_targets",
@@ -41,6 +61,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name in _YIELD_EXPORTS:
+        from vision import human_yield_guard
+
+        return getattr(human_yield_guard, name)
     if name in __all__:
         from vision import screen_capture
 
