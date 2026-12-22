@@ -48,6 +48,8 @@ EXPECTED_TOOLS = {
     "phone_clipboard_push",
     "platform_settings_get",
     "platform_settings_update",
+    "human_yield_configure",
+    "human_yield_status",
     "android_list_apps",
     "android_launch_app",
     "android_foreground_app",

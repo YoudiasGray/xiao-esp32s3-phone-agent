@@ -40,6 +40,10 @@ from mcp_server.settings_store import (  # noqa: E402
     extract_device_settings_patch,
 )
 from mcp_server.transport import XiaoTransport  # noqa: E402
+from vision.human_yield_guard import (  # noqa: E402
+    HumanYieldGuard,
+    make_live_capture_ocr_fn,
+)
 from vision.recovery_guard import (  # noqa: E402
     InterventionStore,
     attempt_safe_airplay_reconnect,
@@ -84,6 +88,72 @@ store = PlaybookStore()
 audit = AuditLogger()
 settings_store = PlatformSettingsStore()
 clipboard_store = ClipboardStore()
+_yield_guard: HumanYieldGuard | None = None
+_yield_capture_fn: Any = None
+
+
+async def _guard_before_hid(action_name: str) -> dict[str, Any] | None:
+    """When HumanYieldGuard is enabled, freeze HID if user took over phone."""
+    if _yield_guard is None or _yield_capture_fn is None:
+        return None
+    was_yielded, _ = await asyncio.to_thread(
+        _yield_guard.ensure_ready,
+        _yield_capture_fn,
+        action_name=action_name,
+    )
+    if was_yielded:
+        return {
+            "ok": False,
+            "yield_resumed": True,
+            "action": action_name,
+            "message": "检测到用户接管手机并已自动避让，用户已切回目标页面；请重新 capture_screen 核对最新界面坐标后再继续。",
+        }
+    return None
+
+
+async def _snapshot_after_hid() -> None:
+    if _yield_guard is None:
+        return
+    try:
+        await asyncio.sleep(0.4)
+        src = find_latest_live_frame(default_live_dir())
+        if src is not None:
+            await asyncio.to_thread(_yield_guard.record_after_frame, src)
+    except Exception:
+        pass
+
+
+@mcp.tool()
+async def human_yield_configure(
+    enabled: bool = True,
+    target_keywords: list[str] | None = None,
+    poll_interval_sec: float = 4.0,
+    stable_polls: int = 2,
+    unexpected_mae_thresh: float = 12.0,
+) -> dict[str, Any]:
+    """启用/关闭全局被动避让守卫（HumanYieldGuard）；启用后每次 HID 操作前检测用户是否切走或手动滑屏。"""
+    global _yield_guard, _yield_capture_fn
+    if not enabled:
+        _yield_guard = None
+        _yield_capture_fn = None
+        return {"ok": True, "enabled": False}
+    _yield_capture_fn = make_live_capture_ocr_fn(default_live_dir())
+    _yield_guard = HumanYieldGuard(
+        target_keywords=tuple(k for k in (target_keywords or []) if k.strip()),
+        poll_interval_sec=max(0.5, float(poll_interval_sec)),
+        stable_polls=max(1, int(stable_polls)),
+        unexpected_mae_thresh=max(1.0, float(unexpected_mae_thresh)),
+        on_event=lambda ev, info: audit.log_action(ev, info, {"ok": True}, 0, note=str(info.get("reason", ""))),
+    )
+    return {"ok": True, "enabled": True, **_yield_guard.status()}
+
+
+@mcp.tool()
+async def human_yield_status() -> dict[str, Any]:
+    """查询全局被动避让守卫（HumanYieldGuard）当前状态。"""
+    if _yield_guard is None:
+        return {"ok": True, "enabled": False}
+    return {"ok": True, "enabled": True, **_yield_guard.status()}
 
 
 def _record(
@@ -411,6 +481,9 @@ async def phone_tap(
     hold_ms: int | None = None,
 ) -> dict[str, Any]:
     """在手机屏幕归一化坐标 (x, y) ∈ [0.0, 1.0] 执行物理蓝牙点击（兼容 iOS 辅助触控）。"""
+    yield_block = await _guard_before_hid("phone_tap")
+    if yield_block is not None:
+        return yield_block
     t0 = time.perf_counter()
     hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
     eff_nudge = bool(hid_cfg["tap_wake_nudge"]) if wake_nudge is None else wake_nudge
@@ -433,6 +506,7 @@ async def phone_tap(
         res,
         t0,
     )
+    await _snapshot_after_hid()
     return res
 
 
@@ -441,6 +515,9 @@ async def phone_long_press(
     x: float, y: float, ms: int = 700, button: str = "left"
 ) -> dict[str, Any]:
     """在归一化坐标 (x, y) 执行长按（默认 700ms）。"""
+    yield_block = await _guard_before_hid("phone_long_press")
+    if yield_block is not None:
+        return yield_block
     t0 = time.perf_counter()
     res = await transport.arequest("long_press", x=x, y=y, ms=ms, button=button)
     await asyncio.to_thread(
@@ -450,6 +527,7 @@ async def phone_long_press(
         res,
         t0,
     )
+    await _snapshot_after_hid()
     return res
 
 
@@ -466,6 +544,9 @@ async def phone_swipe(
     brake_ms: int | None = None,
 ) -> dict[str, Any]:
     """从归一化坐标 (x1, y1) 平滑滑动到 (x2, y2)；支持 profile ('linear'|'ease_out'|'fling')、brake_ms 与 hold_end_ms。"""
+    yield_block = await _guard_before_hid("phone_swipe")
+    if yield_block is not None:
+        return yield_block
     t0 = time.perf_counter()
     hid_cfg = (await asyncio.to_thread(settings_store.get))["hid"]
     eff_hold_end = (
@@ -492,6 +573,7 @@ async def phone_swipe(
         res,
         t0,
     )
+    await _snapshot_after_hid()
     return res
 
 
@@ -572,20 +654,28 @@ async def phone_key_tap(
     key: str, mods: list[str] | None = None
 ) -> dict[str, Any]:
     """发送单键或组合快捷键，例如 key='SPACE', mods=['CMD'] 或 key='ENTER'。"""
+    yield_block = await _guard_before_hid("phone_key_tap")
+    if yield_block is not None:
+        return yield_block
     t0 = time.perf_counter()
     res = await transport.arequest("key_tap", key=key, mods=mods or [])
     await asyncio.to_thread(
         _record, "phone_key_tap", {"key": key, "mods": mods or []}, res, t0
     )
+    await _snapshot_after_hid()
     return res
 
 
 @mcp.tool()
 async def phone_batch(steps: list[dict[str, Any]]) -> dict[str, Any]:
     """按顺序批量执行多个 HID 动作与 wait 步骤，减少往返延迟。"""
+    yield_block = await _guard_before_hid("phone_batch")
+    if yield_block is not None:
+        return yield_block
     t0 = time.perf_counter()
     res = await transport.arequest("hid_batch", steps=steps, timeout=30.0)
     await asyncio.to_thread(_record, "phone_batch", {"steps": steps}, res, t0)
+    await _snapshot_after_hid()
     return res
 
 
